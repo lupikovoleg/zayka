@@ -196,10 +196,15 @@ def tell(text, html=False, buttons=None):
 def bridge():
     """В папке моста записан полный путь к версии."""
     if config.load()["modules"].get("desktop", {}).get("enabled") is True:
+        from ..modules import desktop
+        con = store.connect(desktop.SCHEMA)
+        opened = desktop.bridge_state(con)[0] != "closed"
+        con.close()
         r = subprocess.run([paths.python(), str(paths.current() / "zayka"), "setup", "--refresh"], capture_output=True)
-        tell("Мост к Claude Desktop после обновления " + (
-            "не настроился. В Терминале: zayka setup modules" if r.returncode else
-            "работает с новой версией. Если он был открыт, закрой его сессию и открой заново."))
+        if r.returncode:
+            tell("<b>Мост к Claude Desktop не настроился</b>\nВ программе «Терминал» введи: <code>zayka setup modules</code>", html=True)
+        elif opened:        # закрытый и так возьмёт новую версию, говорить не о чем
+            tell("<b>Мост к Claude Desktop обновился</b>\nЗакрой сессию моста и открой заново.", html=True)
 
 
 def auto(on):

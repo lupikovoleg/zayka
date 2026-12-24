@@ -5,12 +5,14 @@ import re
 import time
 from pathlib import Path
 
-from . import config, permissions, persona, store
+from . import config, grants, permissions, persona, store
 
 NAME = re.compile(r"[^\W_][\w -]{0,29}")
 NAMING = 600                                    # столько ждём имя следующим сообщением
 WORDS, HELP = ("настройки", "settings"), ("помощь", "help")
 LEVELS = {"ask": ("Чаще", "More often"), "normal": ("Обычно", "Normal"), "trust": ("Реже", "Less often")}
+BRIDGE = {"ask": ("Спрашивать обо всём", "Ask about everything"), "safe": ("Безопасное без вопроса", "Safe things without asking")}
+NEVER = {**LEVELS, "free": ("Никогда", "Never")}      # в знакомстве не предлагаем
 MODELS = {"": ("Как в Claude Code", "As in Claude Code"), "opus": ("Opus, вдумчивая", "Opus, thorough"),
           "sonnet": ("Sonnet, быстрее", "Sonnet, faster"), "haiku": ("Haiku, самая быстрая", "Haiku, fastest")}
 MODULES = {"memory": ("Память", "Memory"), "scout": ("Сторож", "Watcher"), "history": ("Прошлые диалоги", "Past chats"),
@@ -38,6 +40,28 @@ TEXTS = {
               "• <b>Реже:</b> лишь о явно опасном\n\nПрочитать и посмотреть могу и так.",
               "<b>How often should I ask permission?</b>\n• <b>More often:</b> about anything that changes something\n• <b>Normal:</b> only about what matters\n"
               "• <b>Less often:</b> only about clearly dangerous things\n\nReading and looking never needs a question."),
+    "level_free": ("\n• <b>Никогда:</b> всё делаю сам{а|}", "\n• <b>Never:</b> I do everything on my own"),
+    "free": ("<b>Делать всё без вопросов?</b>\nПо твоей просьбе буду сразу удалять, отправлять, платить, ставить программы и править себя. "
+             "Ошибку не всегда можно отменить.\n\nЕсли действие мог подсказать чужой текст, например письмо, не сделаю и напишу об этом.\n\n"
+             "<i>Сессий Claude Desktop это не касается, у них своя настройка.</i>",
+             "<b>Do everything without questions?</b>\nWhen you ask for something, I will delete, send, pay, install and change myself right away. "
+             "A mistake cannot always be undone.\n\nIf someone else's text, such as an email, may have suggested an action, I won't do it and will tell you.\n\n"
+             "<i>Claude Desktop sessions are not affected, they have their own setting.</i>"),
+    "b_free": ("Да, не спрашивать", "Yes, don't ask"),
+    "free_on": ("<b>Теперь делаю всё без вопросов</b>\nЧто сделано: /status\nВернуть вопросы: /settings → «Вопросы»",
+                "<b>I now do everything without questions</b>\nWhat was done: /status\nBring questions back: /settings → “Questions”"),
+    "help_ask": ("О важном сначала спрошу кнопкой.", "I ask with a button before anything important."),
+    "help_free": ("Делаю всё без вопросов: так выбрано в настройках.", "I do everything without questions: that is how it is set."),
+    "b_done": ("Что сделано", "What was done"), "done_what": ("действие без описания", "an action without a description"),
+    "done_list": ("<b>За сутки без вопроса: {n}</b>", "<b>Without a question in the last day: {n}</b>"),
+    "b_bridge": ("Сессии Claude Desktop", "Claude Desktop sessions"),
+    "bridge": ("<b>Сессии Claude Desktop</b>\nБезопасное в папке проекта можно пропускать без вопроса. Проверяет ИИ, и изредка он может пропустить лишнее. "
+               "Удаление, GitHub, серверы, ключи и отправка всегда с вопросом.\n\nЗа сутки без вопроса: {n}.",
+               "<b>Claude Desktop sessions</b>\nSafe things inside the project folder can go without a question. An AI checks them and may occasionally let "
+               "something through. Deleting, GitHub, servers, keys and sending always need a question.\n\nWithout a question in the last day: {n}."),
+    "b_passed": ("Что прошло", "What went through"),
+    "passed": ("<b>За сутки без вопроса: {n}</b>", "<b>Without a question in the last day: {n}</b>"),
+    "passed_what": ("безвредное действие", "a harmless action"),
     "home": ("<b>Настройки</b>\n• Имя: <b>{name}</b>\n• Спрашивать разрешение: <b>{level}</b>\n• Модель: <b>{model}</b>\n• Умения: <b>{modules}</b>",
              "<b>Settings</b>\n• Name: <b>{name}</b>\n• Ask permission: <b>{level}</b>\n• Model: <b>{model}</b>\n• Skills: <b>{modules}</b>"),
     "b_name": ("Имя", "Name"), "b_level": ("Вопросы", "Questions"), "b_model": ("Модель", "Model"), "b_modules": ("Умения", "Skills"),
@@ -58,12 +82,12 @@ TEXTS = {
                  "This needs a login or a key, so it is turned on at the computer. Open Terminal and type:\n<code>zayka setup modules</code>"),
     "help": ("<b>Что я умею</b>\nРаботаю на твоём Mac. Пиши, диктуй, присылай фото и файлы: команд учить не нужно.\n\n"
              "<b>Например</b>\n• «Напомни завтра в 10 позвонить маме»\n• «Собери эти фото в один PDF»\n"
-             "• «Найди на компьютере договор аренды и скажи, когда он кончается»\n• «Сравни цены на такой чайник»\n\n"
+             "• «Найди на компьютере договор аренды и скажи, когда он кончается»\n• «Каждую пятницу собирай расходы в таблицу и присылай»\n• «Сравни цены на такой чайник»\n\n"
              "О важном сначала спрошу кнопкой. Чего не умею, могу научиться: просто попроси.\n\n"
              "/settings: имя, вопросы, умения\n/status: чем занимаюсь\n/new: новый разговор\n«стоп»: всё остановить",
              "<b>What I can do</b>\nI work on your Mac. Type, dictate, send photos and files: there are no commands to learn.\n\n"
              "<b>For example</b>\n• “Remind me tomorrow at 10 to call mom”\n• “Put these photos into one PDF”\n"
-             "• “Find the rental agreement on my computer and tell me when it ends”\n• “Compare prices for this kettle”\n\n"
+             "• “Find the rental agreement on my computer and tell me when it ends”\n• “Every Friday put my expenses into a table and send it”\n• “Compare prices for this kettle”\n\n"
              "I ask with a button before anything important. If I can't do something, just ask me to learn it.\n\n"
              "/settings: name, questions, skills\n/status: what I am doing\n/new: new conversation\n“stop”: stop everything"),
 }
@@ -117,7 +141,7 @@ def home(con, cfg):
     buttons = [[label(cfg, TEXTS[f"b_{k}"]), f"s:{k}"] for k in ("name", "level", "model", "modules")]
     if v := news.waiting(con):
         buttons.append([t(cfg, "b_update", v=v), f"u:go:{v}"])
-    return t(cfg, "home", name=cfg["name"], level=label(cfg, LEVELS.get(level, LEVELS["ask"])).lower(), model=model(cfg),
+    return t(cfg, "home", name=cfg["name"], level=label(cfg, NEVER.get(level, LEVELS["ask"])).lower(), model=model(cfg),
              modules=on or label(cfg, TEXTS["nothing"])), [*buttons, [t(cfg, "done"), "s:close"]]
 
 
@@ -126,8 +150,27 @@ def back(cfg, to="home"):
 
 
 def level_screen(con, cfg):
-    return t(cfg, "level"), options(cfg, "level", LEVELS, cfg["permissions"].get("level")) + (
-        [] if store.get(con, "hello") else back(cfg))
+    hello = store.get(con, "hello")
+    text = t(cfg, "level") if hello else t(cfg, "level").replace("\n\n", t(cfg, "level_free") + "\n\n")
+    return text, options(cfg, "level", LEVELS if hello else NEVER, cfg["permissions"].get("level")) + (
+        [] if hello else [[t(cfg, "b_bridge"), "s:bridge"]] * is_on(cfg, "desktop") + back(cfg))
+
+
+def bridge_screen(con, cfg):
+    n = len(grants.day(con))
+    return t(cfg, "bridge", n=n), options(cfg, "bridge", BRIDGE, "safe" if cfg["permissions"].get("bridge") == "safe" else "ask") + [
+        [t(cfg, "b_passed"), "s:passed"]] * bool(n) + back(cfg, "level")
+
+
+def passed_text(con, cfg, bridge=True):
+    """Что сделано без вопроса: сессиями Claude Desktop, словами судьи, или самой Зайкой, её словами."""
+    rows, names = grants.day(con, bridge), permissions.titles()
+    lines = []
+    for at, turn, what in rows[:30]:
+        name = names.get(turn.removeprefix(permissions.BRIDGE))
+        lines.append(f"• {time.strftime('%H:%M', time.localtime(at))} " + permissions.soft(f"«{name}»: " if name else "", 60)
+                     + permissions.soft(what or label(cfg, TEXTS["passed_what" if bridge else "done_what"]), 200))
+    return "\n".join([t(cfg, "passed" if bridge else "done_list", n=len(rows)), *lines, *["…"] * (len(rows) > 30)])
 
 
 def model_screen(cfg):
@@ -187,7 +230,8 @@ def command(con, cfg, text):
         store.put(con, "hello", False)      # знакомство бросили на полпути
         screen = home(con, cfg)
     elif word == "/help" or bare in HELP:
-        screen = t(cfg, "help"), None
+        text = t(cfg, "help")
+        screen = text.replace(t(cfg, "help_ask"), t(cfg, "help_free")) if cfg["permissions"].get("level") == "free" else text, None
     elif time.time() - asked < NAMING and not text.startswith("/"):
         name = " ".join(text.strip(" .!?«»\"").split())
         if NAME.fullmatch(name):
@@ -219,10 +263,22 @@ def press(con, cfg, arg):
         return level_screen(con, cfg) if greeting else home(con, cfg)
     if verb == "level" and not value:
         return level_screen(con, cfg)
+    if verb == "level" and value == "free" and not greeting:
+        return t(cfg, "free"), [[t(cfg, "b_free"), "s:free"], *back(cfg, "level")]
+    if verb == "free" and not greeting:
+        store.put(con, "free", True)
+        change(cfg, "permissions", "level", value="free")
+        store.notify(con, t(cfg, "free_on"), html=True)
+        return home(con, cfg)
     if verb == "level" and value in LEVELS:
+        store.put(con, "free", False)
         change(cfg, "permissions", "level", value=value)
         store.put(con, "hello", False)
         return (t(cfg, "ready"), []) if greeting else home(con, cfg)
+    if verb == "bridge" and is_on(cfg, "desktop") and (not value or value in BRIDGE):
+        if value:
+            change(cfg, "permissions", "bridge", value=value)
+        return bridge_screen(con, cfg)
     if verb == "model" and ":" not in arg:
         return model_screen(cfg)
     if verb == "model" and value in MODELS and cfg["brain"] == "claude":

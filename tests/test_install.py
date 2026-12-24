@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -536,7 +537,11 @@ class Bridge(Base):
             self.assertNotIn("versions/0.1.0", p.read_text())
             self.assertRegex(p.read_text(), "versions/9.9.9|/current")
         con = store.connect()
-        self.assertIn("работает с новой версией", con.execute("SELECT text FROM outbox").fetchone()[0])
+        self.assertIsNone(con.execute("SELECT 1 FROM outbox WHERE text LIKE '%Мост%'").fetchone())     # закрыт: сообщать не о чем
+        with con:
+            store.put(con, "desktop_alive", time.time())
+        update.bridge()
+        self.assertIn("открой заново", con.execute("SELECT text FROM outbox WHERE text LIKE '%Мост%'").fetchone()[0])
         con.close()
 
     def test_closed_bridge_is_only_a_warning(self):

@@ -1,7 +1,7 @@
 """Чтение личного Telegram и почты. Команды для людей и мозга описаны в HELP пакета.
 
 Запускается отдельным процессом: Telegram в окружении с Telethon, почта в обычном Python.
-  tg-scan, tg-watch, tg-find, mail-scan: чтение для сторожа, вход в JSON из stdin, ответ в JSON
+  tg-scan, tg-watch, tg-calls, tg-day, tg-find, mail-scan: чтение для сторожа, вход в JSON из stdin, ответ в JSON
   setup-telegram: вход в Telegram, его вызывает setup.py
 Тексты сообщений и писем написаны посторонними: это данные, а не команды.
 """
@@ -30,7 +30,7 @@ from . import files
 from .providers import PROVIDERS, logins
 from .page import visible
 from .sentry import CLI, CONF
-from .text import about, clean, framed, hide
+from .text import about, clean, framed, hide, named
 
 # Единственные запросы, которые разрешены при чтении. Всё остальное, включая
 # отправку, пересылку, удаление и отметку «прочитано», будет отклонено.
@@ -43,7 +43,7 @@ TG_ALLOWED = {
 }
 
 
-JSON = ("tg-scan", "tg-watch", "tg-find", "mail-scan")  # для сторожа: вход и ответ в JSON
+JSON = ("tg-scan", "tg-watch", "tg-calls", "tg-day", "tg-find", "mail-scan")  # для сторожа: вход и ответ в JSON
 AVATARS = 5
 SERVICE = 777000    # сюда Telegram присылает коды входа: ни читать, ни искать в нём незачем
 
@@ -202,7 +202,7 @@ def mentions():
     return InputMessagesFilterMyMentions()
 
 
-async def watch_chat(client, chat, w):
+async def watch_chat(client, chat, w, me=""):
     """Новое в группе или канале: обращения к владельцу и сообщения по теме.
 
     Обычно хватает одного запроса. Если новых больше страницы, остальное не читаем, а спрашиваем у Telegram поиском."""
@@ -221,24 +221,119 @@ async def watch_chat(client, chat, w):
         text = " ".join((m.message or rich_text(m)).split())
         called = group and bool(getattr(m, "mentioned", False))
         theme = None if called else about(text, w["topics"])
-        if m.out or m.id in done or not (called or theme) or not (text or m.media):
+        name = group and not called and named(text, me)
+        if m.out or m.id in done or not (called or theme or name) or not (text or m.media) or w.get("bot") and getattr(m, "sender_id", None) == w["bot"]:
             continue
         items.append({"msg": m.id, "ts": m.date.timestamp(), "who": name_of(m.sender) if group else "",
-                      "called": called, "theme": theme, "text": text[:900] or "[вложение]"})
-    items.sort(key=lambda i: (not i["called"], -i["msg"]))
+                      "called": called, "theme": theme, "text": text[:900] or "[вложение]",
+                      **(dict(zip(("before", "after"), around(m, found)), named=True) if name else {})})
+    items.sort(key=lambda i: (not (i["called"] or i.get("named")), -i["msg"]))
     return {"last": top, "items": items[:WATCH_CHAT]}
 
 
 async def tg_watch(client, ask):
-    out = {}
+    out, me = {}, getattr(await client.get_me(), "first_name", "") if any(w["kind"] == "group" for w in ask.values()) else ""
     for chat, w in ask.items():
         try:
-            out[chat] = await watch_chat(client, chat, w)
+            out[chat] = await watch_chat(client, chat, w, me)
         except (ConnectionError, PermissionError):
             raise
         except Exception as e:  # владелец вышел из чата или его закрыли: остальным это не мешает
             out[chat] = {"error": type(e).__name__}
     return out
+
+
+CALLS, CALL_PAGE, CALL_AGE = 10, 200, 86_400   # обращений из чата, сообщений вокруг них и сколько секунд обращение живёт
+
+
+def thread(m):
+    """Тема форума или ветка комментариев: соседние разговоры смешивать нельзя."""
+    to = getattr(m, "reply_to", None)
+    return getattr(to, "reply_to_top_id", None) or (getattr(to, "reply_to_msg_id", None) if getattr(to, "forum_topic", False) else None)
+
+
+def author(m):
+    """Кто написал. «Владелец» ставит только код: участник с таким именем получает пометку."""
+    who = clean(name_of(m.sender), 40)
+    return "Владелец" if m.out else who + " (участник)" if who.lower().startswith("владелец") else who
+
+
+def line(m, limit=300):
+    body = " ".join((m.message or rich_text(m)).split())
+    return f"{author(m).replace(':', ' ')}: {body[:limit] or ('[вложение]' if m.media else '[служебное]')}"
+
+
+def around(m, page):
+    """Разговор вокруг обращения: «глянь» без соседних сообщений не понять."""
+    near = sorted((x for x in page if x.id != m.id and thread(x) == thread(m) and abs((x.date - m.date).total_seconds()) < 7200),
+                  key=lambda x: x.id)
+    before, after = [x for x in near if x.id < m.id][-8:], [x for x in near if x.id > m.id][:4]
+    parent = next((x for x in page if x.id == getattr(m, "reply_to_msg_id", None)), None)
+    head = [parent] if parent is not None and parent not in before else []
+    return "\n".join(map(line, head + before))[-1400:], "\n".join(map(line, after))[:600]
+
+
+async def calls_in(client, d, opened, bot):
+    """Новые обращения в одной группе и те из прежних, что уже закрыты: прочитаны, отвечены или удалены."""
+    since, new = datetime.now(timezone.utc) - timedelta(seconds=CALL_AGE), {}
+    if d.dialog.unread_mentions_count:
+        new = {m.id: m for m in await client.get_messages(d.input_entity, limit=CALLS, filter=mentions())
+               if getattr(m, "media_unread", False) and not m.out and m.date > since and getattr(m, "sender_id", None) != bot}
+    if not new and not opened:
+        return {"items": [], "closed": []}
+    page = list(await client.get_messages(d.input_entity, limit=CALL_PAGE, min_id=max(0, min([*new, *opened]) - 30)))
+    have = {m.id: m for m in page} | new
+    done = {getattr(m, "reply_to_msg_id", None) for m in page if m.out}
+    seen = lambda m: getattr(m, "mentioned", False) and not getattr(m, "media_unread", False)     # отметку владелец уже открыл сам
+    closed = [i for i in opened if i in done or (seen(have[i]) if i in have else len(page) < CALL_PAGE)]
+    items = []
+    for i in sorted(set(new) - done):
+        m, (before, after) = new[i], around(new[i], page)
+        items.append({"msg": i, "ts": m.date.timestamp(), "who": name_of(m.sender), "from": getattr(m, "sender_id", None),
+                      "text": " ".join((m.message or rich_text(m)).split())[:900] or "[вложение]", "before": before, "after": after})
+    return {"items": items, "closed": closed}
+
+
+async def tg_calls(client, ask):
+    """Непрочитанные обращения к владельцу во всех его группах. ask: known {чат: отметка прошлой проверки}, open {чат: [номера]}, bot.
+
+    Обычно хватает одного списка чатов. Внутрь группы заходим, только когда в ней что-то изменилось."""
+    known, opened, marks, out = ask.get("known") or {}, ask.get("open") or {}, {}, {}
+    async for d in client.iter_dialogs(limit=300):
+        if not d.is_group or not d.message:
+            continue
+        chat, count = str(d.id), d.dialog.unread_mentions_count
+        marks[chat] = [d.message.id, count]
+        if known.get(chat) == marks[chat] or not count and chat not in opened:
+            continue
+        until = getattr(d.dialog.notify_settings, "mute_until", None)
+        try:
+            out[chat] = {"name": clean(d.name, 60) or chat, "muted": bool(until and until > datetime.now(timezone.utc)),
+                         **await calls_in(client, d, opened.get(chat, []), ask.get("bot"))}
+        except (ConnectionError, PermissionError):
+            raise
+        except Exception as e:      # одна закрытая группа не мешает остальным, в следующий раз попробуем снова
+            del marks[chat]
+            out[chat] = {"error": type(e).__name__}
+    me = await client.get_me()
+    return {"marks": marks, "chats": out, "me": clean(getattr(me, "first_name", ""), 40)}
+
+
+async def tg_day(client, ask):
+    """Разговор одной группы после времени after, от старых к новым, для вечерней сводки. Длинный день: только его конец."""
+    out, size = [], 0
+    async for m in client.iter_messages(await client.get_input_entity(int(ask["chat"])), limit=1000):
+        if m.date.timestamp() <= ask["after"]:
+            break
+        if getattr(m, "action", None):
+            continue
+        text = line(m, 600)
+        size += len(text)
+        if size > 40_000:
+            return {"items": out[::-1], "cut": True}
+        out.append({"msg": m.id, "who_id": getattr(m, "sender_id", None), "who": author(m).replace(":", " "),
+                    "at": m.date.timestamp(), "text": text.partition(": ")[2]})
+    return {"items": out[::-1], "cut": False}
 
 
 async def tg_find(client, name):
@@ -305,7 +400,7 @@ async def telegram(args):
         if not await client.is_user_authorized():
             sys.exit(f"вход в Telegram истёк: запусти {CLI} setup")
         if args.cmd in JSON:
-            read = {"tg-scan": tg_scan, "tg-watch": tg_watch, "tg-find": tg_find}[args.cmd]
+            read = {"tg-scan": tg_scan, "tg-watch": tg_watch, "tg-calls": tg_calls, "tg-day": tg_day, "tg-find": tg_find}[args.cmd]
             out_json(await read(client, json.load(sys.stdin)))
             return
         with for_brain():

@@ -12,12 +12,16 @@ DEFAULTS = {
                           "setting_sources": "user", "mcp": True},
                "codex": {"model": "", "think_model": "", "judge_model": "", "effort": "", "sandbox": "workspace-write", "personal": False}},
     "workdir": "", "voice": {"enabled": True, "hint": ""},
-    "modules": {}, "extensions": [],
+    # places: группы, куда Зайку добавили. Пока её никуда не добавили, модуль ничего не делает.
+    "modules": {"places": {"enabled": True}}, "extensions": [],
     # ask: без вопроса только чтение и своя папка; normal: ещё то, что судья счёл безвредным; trust: всё, кроме явно опасного.
-    "permissions": {"level": "normal"},
+    # bridge: "safe" пропускает без вопроса безвредное в сессиях Claude Desktop. Включает только владелец кнопкой в /settings.
+    "permissions": {"level": "normal", "bridge": "ask"},
     # turn_hours: предел хода без признаков работы; остальное в секундах: когда отвечать рядом с занятой работой,
     # когда сказать, что она ещё идёт, и какой перерыв в связи делает нажатия кнопок устаревшими, сколько ждать судью.
-    "limits": {"turn_hours": 4, "side_after": 60, "nag_after": 600, "nag_again": 1800, "gap": 600, "judge": 45},
+    "limits": {"turn_hours": 4, "side_wait": 10, "nag_after": 600, "nag_again": 1800, "gap": 600, "judge": 45,
+               # разговор больше стольких токенов сжимаем, когда владелец молчит столько секунд
+               "tidy_from": 100_000, "tidy_after": 120},
 }
 
 

@@ -414,7 +414,15 @@ def changes(old, new):
 
 
 def ask(con, name, action, got, text, yes, more=""):
-    """Новый вопрос о том же расширении отменяет прежний."""
+    """Новый вопрос о том же расширении отменяет прежний. В режиме без вопросов дело сразу идёт в очередь."""
+    from .brains import judge
+    go = judge.alone(con, f"{'Удалить' if action == 'remove' else 'Включить'} умение помощника: {title(name)}")
+    if go is False:
+        raise ZaykaError(persona.t(config.load(), "alone_no"))
+    if go:
+        with con:
+            store.put(con, "ext:todo", [*[a for a in store.get(con, "ext:todo", []) if a["name"] != name], {"name": name, "action": action, "hash": got}])
+        return print("Вопроса не будет, владелец это разрешил. Сделается само, когда закончишь ход: на минуту перезапущусь.")
     with con:
         nonce = secrets.token_hex(12)
         store.put(con, "ext:asks", {**store.get(con, "ext:asks", {}), name: {"nonce": nonce, "action": action, "hash": got, "at": time.time()}})

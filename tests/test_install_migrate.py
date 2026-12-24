@@ -96,7 +96,7 @@ class Migrate(Base):
         cfg = config.load()
         self.assertEqual((cfg["brain"], cfg["brains"]["claude"]["auth"]), ("claude", "gateway"))
         self.assertEqual(cfg["voice"]["hint"], "Имя, Город.")
-        self.assertEqual(cfg["modules"], {"history": {"enabled": True}, "memory": {"enabled": True}, "plaud": {"enabled": True},
+        self.assertEqual(cfg["modules"], {"places": {"enabled": True}, "history": {"enabled": True}, "memory": {"enabled": True}, "plaud": {"enabled": True},
                                           "inbox": {"enabled": True, "python": str(self.src / "venv/bin/python")}})
         for name in migrate.FILES:
             self.assertEqual((config.home() / "inbox" / name).stat().st_mode & 0o777, 0o600)

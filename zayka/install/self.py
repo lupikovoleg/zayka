@@ -21,7 +21,8 @@ from contextlib import closing
 from pathlib import Path
 
 from .. import config, permissions, persona, store
-from ..brains import common
+from ..api import ZaykaError
+from ..brains import common, judge
 from . import paths, service, update
 from .update import Failed, Later
 
@@ -183,18 +184,29 @@ def install(note):
         request(stage, note, tree, lambda: os.replace(root, stage))
 
 
+def settled(con, what):
+    try:
+        return judge.alone(con, what)
+    except ZaykaError as e:
+        raise Failed(str(e).rstrip(".")) from None
+
+
 def request(new, note="", tree="", prepare=lambda: None):
     """Передать дело отдельному заданию: этот ход должен закончиться раньше перезапуска."""
     if service.state(LABEL):
         raise Later("прошлый вопрос ещё ждёт ответа владельца")
     if not service.state():
         raise Failed("служба не запущена, спросить владельца некому")
+    with closing(store.connect()) as con:
+        go = settled(con, f"Поставить правку программы самого помощника: {note}" if note else "Вернуть прошлую версию программы самого помощника")
+    if go is False:
+        raise Failed(persona.t(config.load(), "alone_no").rstrip("."))
     prepare()
-    pending().write_text(json.dumps({"old": paths.installed().name, "new": new.name, "note": note, "tree": tree}))
+    pending().write_text(json.dumps({"old": paths.installed().name, "new": new.name, "note": note, "tree": tree, "free": bool(go)}))
     service.bootout(LABEL)
     service.write_plist(LABEL, [paths.python(), "-u", str(official() / "zayka"), "self", "guard"], RunAtLoad=True)
     service.bootstrap(LABEL)
-    print("Владельцу уходит вопрос с кнопкой, второй раз не спрашивай. Закончи ход: переключение начнётся после него, "
+    print(("Вопроса не будет, владелец это разрешил. " if go else "Владельцу уходит вопрос с кнопкой, второй раз не спрашивай. ") + "Закончи ход: переключение начнётся после него, "
           "о результате придёт сообщение.")
 
 
@@ -297,7 +309,7 @@ def guard():
     pending().unlink()
     old, new = (paths.prefix().resolve() / "versions" / p[k] for k in ("old", "new"))
     try:
-        if (answer := ask(*question(old, new, p["note"]))) != "yes":
+        if not p.get("free") and (answer := ask(*question(old, new, p["note"]))) != "yes":
             raise Failed("ты не разрешил" if answer == "no" else "ответа не было")
         end = time.monotonic() + IDLE
         while update.busy():

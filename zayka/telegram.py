@@ -1,6 +1,8 @@
 """Клиент Telegram Bot API. Токен не попадает ни в ошибки, ни в логи."""
+import hashlib
 import html as htmllib
 import json
+import os
 import re
 import secrets
 import sys
@@ -20,6 +22,7 @@ MAX_FILE = 50_000_000
 BIG_FILE = 5_000_000          # такой файл без подтверждения повторяем один раз
 MAX_UNSURE = 8                # столько раз текст может остаться без подтверждения
 FINAL = (400, 401, 403, 413)  # повтор не поможет
+TRUST = 120                   # секунд: столько после остановки верим сохранённому номеру
 NOTHING = {"key": None, "base": None, "failed": False, "unsure": 0}
 
 
@@ -82,6 +85,19 @@ def honest_links(text):
     return out if n == len(re.findall(r"(?i)<a[\s>/]", text)) else None
 
 
+def closed(text):
+    """Начало ещё не дописанного HTML: обрывок тега убран, открытое закрыто, недописанной ссылки нет."""
+    text, stack = re.sub(r"<[^<>]*$|&#?\w{0,8}$", "", text), []
+    for m in TAG.finditer(text):
+        if not m[1]:
+            stack.append((m[2], m.start()))
+        elif stack and stack[-1][0] == m[2]:
+            stack.pop()
+    if link := next((at for name, at in stack if name == "a"), None):
+        return closed(text[:link])
+    return text + "".join(f"</{name}>" for name, _ in reversed(stack))
+
+
 def split_html(text, limit=3500):
     """Делит по строкам и только там, где все теги закрыты. Возвращает [(кусок, это_html)]."""
     blocks, cur, depth = [], [], 0
@@ -114,16 +130,53 @@ def split(text, html=False):
     return [x for x in parts if x[0].strip()] or [("…", False)]
 
 
+WIDE = 20
+
+
 def keyboard(buttons):
-    """[[подпись, callback_data], ...], по две в ряд."""
-    b = [{"text": t, "callback_data": d} for t, d in buttons]
-    return {"inline_keyboard": [b[i:i + 2] for i in range(0, len(b), 2)]}
+    """[[подпись, callback_data], ...], по две в ряд. Длинная подпись занимает ряд целиком, иначе телефон её обрежет."""
+    rows, half = [], False
+    for t, d in buttons:
+        if half and len(t) <= WIDE:
+            rows[-1].append({"text": t, "callback_data": d})
+            half = False
+        else:
+            rows.append([{"text": t, "callback_data": d}])
+            half = len(t) <= WIDE
+    return {"inline_keyboard": rows}
+
+
+class Groups:
+    """Что разрешено модулю в чужих чатах. Токена здесь не видно."""
+    def __init__(self, tg):
+        self.send, self.fetch, self._tg, self._me = tg.send_out, tg.download, tg, None
+
+    def me(self):
+        """{id, username, first_name, can_read_all_group_messages}. Узнаём один раз."""
+        self._me = self._me or self._tg.retry("getMe")
+        return self._me
+
+    def typing(self, chat, thread=None):
+        self._tg.quiet("sendChatAction", chat_id=int(chat), action="typing", **({"message_thread_id": thread} if thread else {}))
+
+    def leave(self, chat):
+        return self._tg.quiet("leaveChat", chat_id=int(chat))
 
 
 class Telegram:
-    def __init__(self, token, owner):
-        self._token, self.owner = token, int(owner)
+    def __init__(self, token, owner, place=None):
+        """place: файл с номером последнего сообщения и отпечатком того, что сейчас отправляется. По нему копии находятся и после
+        перезапуска посреди отправки."""
+        self._token, self.owner, self.place = token, int(owner), place
         self._lock, self._known, self._sending, self._copies = threading.Lock(), set(), dict(NOTHING), {}
+        self._hold = 0          # до этого времени черновики не шлём
+        self._left = ""         # отпечаток сообщения, на котором остановился прежний процесс
+        try:        # отметка обновляется при каждом опросе. Старой не верим: пока нас не было, номера могла занять другая версия
+            if place and time.time() - place.stat().st_mtime < TRUST:
+                last, _, self._left = place.read_text().partition(" ")
+                self._known = {int(last)}
+        except (OSError, ValueError):
+            pass
 
     def call(self, method, wait=20, file=None, **params):
         """wait: сколько ждать сеть. Параметр timeout у getUpdates принадлежит самому Telegram."""
@@ -160,7 +213,19 @@ class Telegram:
             raise err from None
         if not data.get("ok"):
             raise ApiError(f"{method}: отказ")
+        if method == "getUpdates" and self.place and self.place.is_file():
+            os.utime(self.place)
         return data["result"]
+
+    def draft(self, num, text):
+        """Исчезающий черновик: видно, чем занята работа, а в чате ничего не остаётся. Не дошёл: не беда, следующий скоро."""
+        if time.time() < self._hold:
+            return
+        try:
+            self.call("sendMessageDraft", wait=4, chat_id=self.owner, draft_id=num, text=text, parse_mode="HTML")
+        except ApiError as e:
+            # Не принял вовсе: спросим через час, вдруг дело было в одном сообщении.
+            self._hold = time.time() + (max(5, e.retry_after) if e.code == 429 else 60 if e.code == 400 else 3600 if e.code in FINAL + (404,) else 3)
 
     def download(self, file_id):
         path = self.retry("getFile", file_id=file_id)["file_path"]
@@ -197,14 +262,32 @@ class Telegram:
             with self._lock:
                 self._known.add(mid)
                 self._known = {i for i in self._known if i > max(self._known) - 500}
+                self.save()
+
+    def save(self):
+        if self.place:
+            now = self._sending
+            last = now["base"] if now["key"] else max(self._known, default=None)
+            self.place.write_text(f"{last} {now['key']}" if last and now["key"] else str(last)) if last else self.place.unlink(missing_ok=True)
+
+    def forget(self):
+        """Могла остаться копия, номера которой мы не знаем. Следующее сообщение не должно принять её за свою."""
+        with self._lock:
+            self._known, self._sending = set(), dict(NOTHING)
+            self.save()
 
     def deliver(self, method, **params):
         """Отправляет сообщение. Обрыв после запроса означает повтор: лишнее сообщение лучше потерянного."""
         file = params.get("file")
-        key = (method, file[1], hash(file[2])) if file else (method, json.dumps(params, sort_keys=True))
+        what = {k: v for k, v in params.items() if k != "file"}
+        key = hashlib.sha256(repr([method, sorted(what.items(), key=lambda i: i[0]), file and file[1]]).encode() + (file[2] if file else b"")).hexdigest()
         with self._lock:
             if self._sending["key"] != key:  # то же сообщение после сбоя продолжает прежний счёт
-                self._sending = {"key": key, "base": max(self._known, default=None), "failed": False, "unsure": 0}
+                if self._sending["unsure"] or self._left not in ("", key):      # от прошлого могли остаться копии: их номера не наши
+                    self._known = set()
+                self._sending = {"key": key, "base": max(self._known, default=None), "failed": self._left == key, "unsure": 0}
+                self._left = ""
+                self.save()
             now = self._sending
         limit = MAX_UNSURE if not file else 2 if len(file[2]) > BIG_FILE else 4
         for attempt in range(4):
@@ -215,13 +298,13 @@ class Telegram:
                 now["failed"] = True
                 now["unsure"] += e.unsure
                 if now["unsure"] >= limit:  # связь есть, но ответы не доходят: не засыпать же копиями
-                    self._sending = dict(NOTHING)
+                    self.forget()
                     if file:
                         raise
                     log(f"{e}: нет подтверждения {limit} раз подряд, больше не повторяю")
                     return None
                 if e.code in FINAL:
-                    self._sending = dict(NOTHING)
+                    self.forget() if now["unsure"] else self._sending.update(NOTHING)
                 if attempt == 3 or e.code in FINAL:
                     raise
                 time.sleep(pause(e, attempt))
@@ -282,6 +365,20 @@ class Telegram:
         parts = split(text, html)
         for n, (part, marked) in enumerate(parts, 1):
             self.send_part(part, marked, buttons if n == len(parts) else None)
+
+    # ---------- чужие чаты ----------
+
+    def send_out(self, chat, text, reply_to=None, thread=None):
+        """Простой текст в группу, возвращает номер. Ровно один запрос: оборвался (unsure), значит, дошло ли, неизвестно, и решает вызвавший."""
+        params = {"chat_id": int(chat), "text": text, "link_preview_options": {"is_disabled": True}}
+        if reply_to:
+            params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        if thread:
+            params["message_thread_id"] = thread
+        mid = self.call("sendMessage", **params).get("message_id")
+        if int(chat) > -10 ** 12:       # у обычной группы общий счёт номеров с личным чатом
+            self.remember(mid)
+        return mid
 
     def quiet(self, method, **params):
         """Украшения: реакции, «печатает…», подписи кнопок. Не вышло: не страшно."""

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 
 from .. import config, permissions, persona, safe, store
 from . import common, judge
@@ -69,6 +70,12 @@ def main():
     req = json.load(sys.stdin)
     turn = permissions.hook_turn(req, os.environ)
     who, why = common.source(turn), ""
+    if req.get("hook_event_name") == "Stop":
+        if text := added(req, turn, "midway_end"):
+            print(json.dumps({"decision": "block", "reason": text}))
+        return
+    if text := added(req, turn, "midway_step"):
+        return say("deny", text)
     con = store.connect()
     seen = store.seen(con, turn)
     con.close()
@@ -76,12 +83,48 @@ def main():
     if got == "deny":
         why = persona.t(config.load(), refusal(req["tool_name"], who))
     if got in ("judge", "ask"):
-        got, *words = judge.settle(turn, who, req["tool_name"], permissions.describe(req)[0], str(req.get("cwd") or ""), got == "ask")
-        answer = {"behavior": "allow"} if got == "safe" else permissions.decide(req, turn, words)
+        fixed = got == "ask"
+        body, about = permissions.describe(req)
+        got, *words = judge.settle(turn, who, req["tool_name"], body, str(req.get("cwd") or ""), fixed, about)
+        answer = {"behavior": "allow"} if got == "safe" else permissions.alone(*words) if got == "deny" else permissions.decide(req, turn, words, fixed)
         got, why = answer["behavior"], answer.get("message", "")
+        if got == "allow" and (text := added(req, turn, "midway_step")):    # пришло, пока ждали судью или кнопку
+            got, why = "deny", text
+    say(got, why)
+
+
+def added(req, turn, key):
+    """Что владелец дописал к просьбе. Помощнику внутри хода не отдаём: он не знает, о чём вся работа."""
+    if not turn or req.get("agent_id"):
+        return ""
+    con = store.connect()
+    try:
+        got = store.corrections(con, turn)
+        return persona.t(config.load(), key, mark=store.owner_mark(con), text="\n\n".join(t for _, t in got)) if got else ""
+    finally:
+        con.close()
+
+
+def say(got, why):
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": got,
                                              **({"permissionDecisionReason": why} if why and got == "deny" else {})}}))
 
 
+def broken(e):
+    """Проверка сломалась: действие не пройдёт, но молчать об этом нельзя. Не чаще раза в час."""
+    judge.log(f"проверка разрешений: {type(e).__name__}")
+    con = store.connect()
+    with con:
+        if time.time() - store.get(con, "hook_broken", 0) > 3600:
+            store.put(con, "hook_broken", time.time())
+            store.notify(con, persona.t(config.load(), "hook_broken"), html=True)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        try:
+            broken(e)
+        finally:
+            sys.exit(2)

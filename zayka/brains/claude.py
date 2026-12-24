@@ -1,7 +1,9 @@
 """Claude Code: один процесс `claude -p` на ход."""
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import json
 import re
 import shlex
@@ -12,7 +14,7 @@ import uuid
 from pathlib import Path
 
 from ..api import NotLoggedIn, Result, ZaykaError
-from .. import persona
+from .. import config, persona, store
 from . import common
 
 HOOK_TIMEOUT = 3720      # владелец отвечает до часа, хук должен дождаться
@@ -41,6 +43,76 @@ def private(text: str):
 
 def tokens(d: dict) -> int:
     return sum(v for k, v in (d.get("usage") or {}).items() if k.endswith("_tokens") and isinstance(v, int))
+
+
+STREAM = ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+FULL = 400_000      # чуть раньше этого размера Claude сожмёт разговор сам, даже посреди работы. Обычно раньше успевает уборка в паузе
+
+
+def media(image: bytes) -> str:
+    """Вид картинки по первым байтам: словам отправителя не верим."""
+    for start, what in ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"), (b"GIF87a", "gif"), (b"GIF89a", "gif")):
+        if image.startswith(start):
+            return f"image/{what}"
+    if image[:4] == b"RIFF" and image[8:12] == b"WEBP":
+        return "image/webp"
+    raise ZaykaError("Такую картинку мозг не возьмёт: нужна PNG, JPEG, WEBP или GIF.")
+
+
+class Watch:
+    """Поток событий хода: чем занят, что уже написано и сколько занимает разговор."""
+    def __init__(self, progress=None):
+        self.progress, self.text, self.context, self.compacted = progress or (lambda *a: None), "", 0, False
+
+    def __call__(self, line: str) -> bool:
+        """Правда, если строка нужна и после хода."""
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return True
+        if not isinstance(d, dict) or d.get("type") in (None, "result"):
+            return True
+        try:
+            if not d.get("parent_tool_use_id"):      # помощники внутри хода говорят не с владельцем
+                self.see(d)
+        except (AttributeError, KeyError, TypeError):
+            pass
+        return False
+
+    def see(self, d: dict):
+        if d["type"] == "stream_event":
+            e = d["event"]
+            if e["type"] == "message_start":
+                self.text = ""
+            elif e["type"] == "content_block_delta" and e["delta"].get("type") == "text_delta":
+                self.text += e["delta"]["text"]
+                self.progress("", "", self.text)
+        elif d["type"] == "assistant":
+            u = d["message"].get("usage") or {}
+            self.context = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+            for b in d["message"].get("content") or []:
+                if b.get("type") == "tool_use":
+                    self.progress(b["name"], str((b.get("input") or {}).get("description") or ""), "")
+        elif d["type"] == "system" and d.get("subtype") == "compact_boundary":
+            self.compacted = True
+
+
+def ending(out: str) -> dict | None:
+    """Итог хода: последняя строка вывода, а у ответа без потока он весь."""
+    for line in reversed(out.strip().splitlines()):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            return d
+    return None
+
+
+def gone(session_id: str, out: str, err: str) -> bool:
+    """Claude ищет разговор до запроса к модели. Эта ошибка без единого обращения к модели значит, что ход не начинался."""
+    say, d = f"No conversation found with session ID: {session_id}", ending(out)
+    return err.strip() == say and (not out.strip() or bool(d) and d.get("num_turns") == 0 and d.get("errors") == [say])
 
 
 class Claude:
@@ -74,13 +146,50 @@ class Claude:
             raise NotLoggedIn(f"Claude: не задан {name}.")
         return self.secrets[name]
 
-    def command(self, model: str | None) -> list[str]:
-        return [self.exe(), "-p", "--output-format", "json"] + (["--model", model] if model else [])
+    def command(self, model: str | None, how=("--output-format", "json")) -> list[str]:
+        return [self.exe(), "-p", *how] + (["--model", model] if model else [])
 
-    def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="") -> Result:
+    def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="", progress=None) -> Result:
         """ask не нужен: о разрешениях спрашивает хук, отдельным процессом и через базу. Ход он узнаёт из окружения."""
+        system, watch = system.replace(persona.cli_command(), common.SHORT), Watch(progress)
+        if session_id and not self.knows(session_id, system):
+            text = persona.t(config.load(), "system_news", body=system) + "\n\n" + text
+        out, err, p = self.go(text, session_id, system, workdir, cancelled, turn, watch)
+        if session_id and p.returncode and gone(session_id, out, err):
+            raise common.session_lost("Claude: прошлый разговор не найден. Начните новый: /new")
+        got = self.parse(p, out, err)
+        got.context = watch.context
+        self.knows(got.session_id, system, True)
+        return got
+
+    def compact(self, session_id, *, system, workdir, cancelled, keep) -> Result:
+        """Штатное /compact на копии разговора. Прав у этого хода нет: его номера нет в базе, а инструменты сжатию не нужны."""
+        watch = Watch()
+        out, err, p = self.go("/compact " + " ".join(keep.split()), session_id, system.replace(persona.cli_command(), common.SHORT), workdir,
+                              cancelled, "", watch, ["--fork-session"], 240)
+        got = self.parse(p, out, err)
+        if not watch.compacted or not got.session_id or got.session_id == session_id:
+            raise ZaykaError("Claude: разговор не сжался.")
+        return got
+
+    @staticmethod
+    def knows(session_id, system, now=False) -> bool:
+        """Claude запоминает инструкции в начале разговора и новых сам не замечает. Зато одинаковое начало запроса он берёт из кеша,
+        а не читает разговор заново. Поэтому об изменениях говорим один раз, сообщением. now: только что узнал."""
+        mark, con = hashlib.sha256(system.encode()).hexdigest(), store.connect()
+        try:
+            told = store.get(con, "told:claude", {})
+            if now and session_id and told.get(session_id) != mark:
+                with con:
+                    store.put(con, "told:claude", dict([*((k, v) for k, v in told.items() if k != session_id), (session_id, mark)][-20:]))
+            return told.get(session_id) == mark
+        finally:
+            con.close()
+
+    def go(self, text, session_id, system, workdir, cancelled, turn, watch, more=(), limit=0):
+        """Один запуск claude -p. Возвращает (итог, ошибки, процесс)."""
         env = common.turn_env(self.env(), turn or uuid.uuid4().hex)
-        system = system.replace(persona.cli_command(), common.SHORT)
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(FULL)
         sources, mcp = self.cfg.get("setting_sources") or "", bool(self.cfg.get("mcp"))
         settings = {
             "hooks": {
@@ -88,14 +197,14 @@ class Claude:
                     {"type": "command", "command": hook_command(), "timeout": HOOK_TIMEOUT}]}],
                 # Код 2 запрещает действие: сломанный хук не должен молча пропускать всё подряд.
                 "PreToolUse": [{"hooks": [{"type": "command", "command": python("zayka.brains.allow") + " || exit 2",
-                                           "timeout": HOOK_TIMEOUT}]}]},
+                                           "timeout": HOOK_TIMEOUT}]}],
+                # Поправка, которая пришла после последнего действия. Сбой здесь работу не держит.
+                "Stop": [{"hooks": [{"type": "command", "command": python("zayka.brains.allow") + " || true", "timeout": 60}]}]},
             # Read действует и на cat, grep, ls в Bash, Edit на любую запись
             "permissions": {"deny": [f"{tool}(/{d}/**)" for d in common.secret_dirs() for tool in ("Read", "Edit")]
                             + [f"Edit(/{d}/**)" for d in common.code_dirs()]}}
-        cmd = self.command(self.cfg.get("model")) + (["--effort", self.cfg["effort"]] if self.cfg.get("effort") else []) + ["--permission-mode", "manual", "--setting-sources", sources,
-                                "--settings", json.dumps(settings, ensure_ascii=False),
-                                # иначе в продолженном разговоре навсегда остаётся system первого хода
-                                "--system-prompt-snapshot", "off"]
+        cmd = self.command(self.cfg.get("model"), STREAM) + (["--effort", self.cfg["effort"]] if self.cfg.get("effort") else []) + ["--permission-mode", "manual", "--setting-sources", sources,
+                                "--settings", json.dumps(settings, ensure_ascii=False), *more]
         if not mcp:
             cmd.append("--strict-mcp-config")
         if session_id:
@@ -106,32 +215,29 @@ class Claude:
                        for pid, row in common.tree([p.pid]).items() if pid != p.pid)
         with private(system) as path:       # аргументы видны всем программам этого компьютера, файл нет
             p = common.spawn(cmd + ["--append-system-prompt-file", path], workdir, env)
-            out, err = common.communicate(p, text, cancelled, common.turn_limit(), waiting, alive=True)
-        # Claude ищет разговор до запроса к модели: пустой вывод и эта ошибка значат, что ход не начинался.
-        if session_id and p.returncode and not out.strip() and \
-                err.strip() == f"No conversation found with session ID: {session_id}":
-            raise common.session_lost("Claude: прошлый разговор не найден. Начните новый: /new")
-        return self.parse(p, out, err)
+            return *common.communicate(p, text, cancelled, limit or common.turn_limit(), waiting, alive=not limit, line=watch), p
 
-    def think(self, text, *, system, timeout=180) -> Result:
+    def think(self, text, *, system, timeout=180, images=()) -> Result:
         # Claude Code сам вставляет в запрос файл, названный как @путь, даже без инструментов: проверено.
         # Чужое письмо так прочитало бы любой файл, поэтому после каждой @ ставим невидимый пробел.
         text = text.replace("@", "@" + GAP)
-        env = self.env()
+        env, how, watch = self.env(), (), None
+        if images:      # картинки идут прямо в запросе. Вывод тогда бывает только потоком, итог в нём отдельной строкой
+            how, watch = (("--input-format", "stream-json", "--output-format", "stream-json", "--verbose"),), Watch()
+            text = json.dumps({"type": "user", "message": {"role": "user", "content": [
+                *({"type": "image", "source": {"type": "base64", "media_type": media(i), "data": base64.b64encode(i).decode()}} for i in images),
+                {"type": "text", "text": text}]}}, ensure_ascii=False) + "\n"
         with tempfile.TemporaryDirectory(prefix="zayka-think-") as d, private(system) as path:
-            p = common.spawn(self.command(self.cfg.get("think_model") or self.cfg.get("model")) + [
+            p = common.spawn(self.command(self.cfg.get("think_model") or self.cfg.get("model"), *how) + [
                 "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
                 "--no-session-persistence", "--system-prompt-file", path], d, env)
-            got = self.parse(p, *common.communicate(p, text, lambda: False, timeout))
+            got = self.parse(p, *common.communicate(p, text, lambda: False, timeout, line=watch))
         return Result(got.text.replace("@" + GAP, "@"), None, got.tokens)
 
     def parse(self, p, out: str, err: str) -> Result:
         """В ошибку попадают только служебные коды: в тексте может оказаться что угодно."""
-        try:
-            d = json.loads(out)
-        except ValueError:
-            d = None
-        if not isinstance(d, dict):
+        d = ending(out)
+        if d is None:
             if "unknown option" in err:
                 raise ZaykaError("Claude Code устарел, его нужно обновить: claude update")
             raise ZaykaError(f"Claude: непонятный ответ, код выхода {p.returncode}.")

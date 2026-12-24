@@ -1,12 +1,13 @@
 """Модуль inbox: следит за почтой и личным Telegram. Только чтение."""
 import argparse
 import json
+import os
 import subprocess
 import sys
 
 from ... import config, store
 from ...brains import common
-from .sentry import CLI, SCHEMA, Inbox, accounts_cmd, accounts_env, show, tg_python, watch_add, watch_line, watch_remove
+from .sentry import CLI, SCHEMA, Inbox, accounts_cmd, accounts_env, calls_quiet, show, tg_python, watch_add, watch_line, watch_remove
 from .text import framed
 
 HELP = f"""Почта и личный Telegram, только чтение.
@@ -18,6 +19,7 @@ HELP = f"""Почта и личный Telegram, только чтение.
   {CLI} tg-search ТЕКСТ [--chat ИМЯ]      поиск по сообщениям
   {CLI} tg-photos ИМЯ [ПАПКА] [--limit 30] скачать аватарки и фото из личного чата
   {CLI} tg-files ИМЯ [ПАПКА] [--limit 10] скачать последние файлы чата
+  {CLI} calls quiet|loud ИМЯ               обращения из этой группы только в сводку или снова сразу
   {CLI} watch list                        группы и каналы под присмотром
   {CLI} watch add ИМЯ ["тема, тема"]      следить; без тем только обращения к владельцу
   {CLI} watch remove ИМЯ                  больше не следить
@@ -57,6 +59,20 @@ def watch(argv, home, cfg):
         con.close()
 
 
+def calls(argv, home, cfg):
+    if len(argv) != 2 or argv[0] not in ("quiet", "loud"):
+        sys.exit(HELP)
+    con = store.connect(SCHEMA)
+    try:
+        # Убавить можно и ответом на само сообщение об обращении, хотя внутри него чужой текст: хуже от этого не станет.
+        if argv[0] == "loud" or common.source(os.environ.get("ZAYKA_TURN", "")) != "mixed":
+            common.owner_only(con)
+        name = calls_quiet(con, home, cfg, argv[1], argv[0] == "quiet")
+        print(f"«{name}»: " + ("обращения теперь только в сводке." if argv[0] == "quiet" else "об обращениях снова пишу сразу.") + " Скажи об этом владельцу.")
+    finally:
+        con.close()
+
+
 def cli(argv):
     cmd, home = argv[0] if argv else "", config.home()
     cfg = config.load()["modules"].get("inbox", {})
@@ -72,9 +88,11 @@ def cli(argv):
         if not found:
             sys.exit("такого сигнала нет")
         print(framed(json.dumps(found, ensure_ascii=False, indent=1)))
+    elif cmd == "calls":
+        calls(argv[1:], home, cfg)
     elif cmd == "watch":
         watch(argv[1:], home, cfg)
-    elif cmd in ("tg-scan", "tg-watch", "tg-find", "mail-scan"):  # их ответ идёт без меток и не для мозга
+    elif cmd in ("tg-scan", "tg-watch", "tg-calls", "tg-day", "tg-find", "mail-scan"):  # их ответ идёт без меток и не для мозга
         sys.exit("это служебная команда сторожа")
     elif cmd.startswith("tg-"):  # Telethon живёт в своём окружении
         try:

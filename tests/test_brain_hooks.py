@@ -219,6 +219,22 @@ class VerdictTest(Base):
             judge.settle("1-a", "plaud-part", "Bash", "touch x", "/")
         self.assertEqual([("чужие письма" in s, "диктофонной" in s) for s in asked], [(False, False), (True, False), (True, True)])
 
+    def test_base_of_previous_version(self):
+        """После обновления в базе остаётся таблица решений без новых колонок: судья работает, а прежняя версия при откате найдёт своё."""
+        old = "CREATE TABLE IF NOT EXISTS judged(k TEXT PRIMARY KEY, verdict TEXT, why TEXT, at REAL);"
+        con = store.connect(old)
+        with con:
+            con.execute("INSERT INTO judged VALUES('a','SAFE','да',1)")
+        con.close()
+        asked = []
+        with mock.patch.object(judge, "think", lambda cfg, text, system: asked.append(1) or "DANGER\nопасно\nУдалю файл\nONCE"):
+            for _ in range(2):
+                self.assertEqual(judge.settle("t", "telegram", "Bash", "touch x", "/"), ("ask", "опасно", "Удалю файл", ""))
+        self.assertEqual(len(asked), 1)     # второй раз ответ взят из базы
+        con = store.connect(old)
+        self.assertEqual(con.execute("SELECT * FROM judged").fetchall(), [("a", "SAFE", "да", 1.0)])
+        con.close()
+
     def test_masks(self):
         (self.dir / "HOME/.ssh").mkdir(parents=True)
         with mock.patch.dict(os.environ, {"HOME": str(self.dir / "HOME")}):
@@ -300,6 +316,16 @@ class VerdictTest(Base):
         for bad in (ZaykaError("x"), SystemExit(1), OSError()):
             with mock.patch.object(judge, "think", side_effect=bad):
                 self.assertEqual(judge.judge("touch x", "/")[0], "ask")
+
+    def test_huge_line_does_not_hang_the_check(self):
+        """Картинка внутри js это одно слово на сотни килобайт. Вопрос при этом обязан прийти сразу."""
+        (self.work / "model.js").write_text("const M='" + "Ab3/+x" * 100_000 + "'")
+        (self.work / "engine.py").write_text("print('engine')")
+        (self.work / "bake.py").write_text("import engine\nopen('model.js').read()")
+        start = time.time()
+        got = judge.scripts("python3 bake.py", str(self.work))
+        self.assertLess(time.time() - start, 3)
+        self.assertTrue(any("print('engine')" in f for f in got))
 
     def test_urls(self):
         for url in ("https://example.com", "http://docs.example.co.uk/a/b.html?x=1"):

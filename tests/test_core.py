@@ -1,4 +1,5 @@
 """Ядро без сети и настоящих мозгов: python3 -m unittest discover -s tests -p 'test_core*.py'"""
+import contextlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from zayka import cli, config, core, permissions, persona, registry, store, telegram, voice
+from zayka.brains import judge
 from zayka.api import NotLoggedIn, PermissionAsk, Result, Step, ZaykaError
 
 ME, OTHER = 111, 222
@@ -24,6 +26,7 @@ class FakeTG:
     owner = ME
 
     def __init__(self):
+        self.drafts = []
         self.sent, self.reactions, self.quiets, self.updates, self.files, self.fail = [], [], [], [], [], None
 
     def call(self, method, **p):
@@ -45,6 +48,9 @@ class FakeTG:
         if self.fail:
             raise self.fail
         self.sent.append((part, marked, buttons))
+
+    def draft(self, num, text):
+        self.drafts.append((num, text))
 
     def send_file(self, path):
         self.files.append(path)
@@ -96,6 +102,9 @@ class Base(unittest.TestCase):
             p = mock.patch.object(target, "POLL", value)
             p.start()
             self.addCleanup(p.stop)
+        silent = mock.patch.object(judge, "think", side_effect=ZaykaError("в тестах судьи нет"))    # иначе запустился бы настоящий Claude
+        silent.start()
+        self.addCleanup(silent.stop)
         quiet = mock.patch.object(sys, "stderr", io.StringIO())
         self.err = quiet.start()
         self.addCleanup(quiet.stop)
@@ -563,7 +572,7 @@ class PermissionTests(Base):
     def test_closed_question_is_not_delivered(self):
         permissions.request(self.con, self.ASK, "t", wait=0)
         self.app.outbox_step(self.con)
-        self.assertEqual([s[0] for s in self.tg.sent], ["Ответа не было почти час. Действие не выполнено."])
+        self.assertEqual([s[0] for s in self.tg.sent], ["Ответа не было почти час, поэтому не сделано:\n<b>Удалить</b>\n\nЕщё нужно? Напиши «сделай»."])
 
     def hook(self, req, turn="t"):
         out = io.StringIO()
@@ -739,7 +748,7 @@ class OutTests(Base):
         self.assertEqual(self.notices(), [])
         with mock.patch.object(core.time, "time", return_value=time.time() + 7300):
             self.app.remind_step(self.con), self.app.remind_step(self.con)
-        self.assertEqual(self.notices(), ["Напоминаю. позвонить {x}"])
+        self.assertEqual(self.notices(), ["<b>Напоминаю</b>\nпозвонить {x}"])
         for bad in (["2020-01-01 10:00", "x"], ["завтра", "x"], []):
             with self.assertRaises(SystemExit):
                 cli.main(["remind", *bad])
@@ -980,6 +989,40 @@ class LostConnectionTests(Base):
         fresh.send("ещё")
         self.assertEqual(self.srv.texts()[-2:], ["ещё", "ещё"])
 
+    def test_restart_in_the_middle(self):
+        """Перезапуск посреди отправки: копии прежнего процесса узнаются по сохранённому номеру."""
+        place = self.home / "last_message"
+        telegram.Telegram("t", ME, place).send("раз")
+
+        def die(text):                                          # отправил и не успел это узнать
+            self.srv.cuts = ["после"]
+            with mock.patch.object(telegram.time, "sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                telegram.Telegram("t", ME, place).send(text)
+        for n, cuts in enumerate((["после"], [], ["до", "после"])):
+            die(f"отчёт {n}")
+            self.srv.cuts = list(cuts)
+            telegram.Telegram("t", ME, place).send(f"отчёт {n}")
+        self.assertEqual(self.srv.texts(), ["начало", "раз", "отчёт 0", "отчёт 1", "отчёт 2"])
+        die("вопрос")                                           # после запуска он уже не нужен, уходит другое
+        telegram.Telegram("t", ME, place).send("итог")
+        self.assertEqual(self.srv.texts()[-2:], ["вопрос", "итог"])
+        telegram.Telegram("t", ME, place).send("точка")
+        os.utime(place, (1, 1))                                 # старой отметке не верим
+        self.srv.add("чужая версия")
+        telegram.Telegram("t", ME, place).send("ответ")
+        self.assertEqual(self.srv.texts()[-2:], ["чужая версия", "ответ"])
+
+    def test_next_message_survives_after_giving_up(self):
+        """Копии сообщения, от которого отступились, не должны стоить следующему жизни."""
+        self.srv.cuts = ["после"] * telegram.MAX_UNSURE
+        for _ in range(3):
+            with contextlib.suppress(telegram.ApiError):
+                if self.real.send_part("один") is None:
+                    break
+        self.srv.cuts = ["после"]
+        self.real.send("два")
+        self.assertIn("два", self.srv.texts())
+
     def test_order_survives_long_outage(self):
         with self.con:
             for t in ("один", "два", "три"):
@@ -1166,13 +1209,13 @@ class PersonaTests(Base):
         en = {**self.app.cfg, "language": "en"}
         self.assertEqual([persona.t(c, "stopped") for c in (self.app.cfg, he, en)],
                          ["Остановила.", "Остановил.", "Stopped."])
-        self.assertEqual(persona.t(he, "remind", text="{a|b} {x}"), "Напоминаю. {a|b} {x}")
+        self.assertEqual(persona.t(he, "remind", text="{a|b} {x}"), "<b>Напоминаю</b>\n{a|b} {x}")
         for cfg in (self.app.cfg, he, en):
             s = persona.system(cfg, self.home, ["МОДУЛЬ"])
             self.assertTrue(cfg["name"] in s and " remind " in s and s.endswith("МОДУЛЬ"))
             for key, pair in persona.TEXTS.items():
                 kw = {k: "1" for k in ("text", "n", "error", "brain", "login", "now", "queue", "session", "modules",
-                                       "min", "type", "what", "name", "names", "tool", "cwd", "mark", "body", "answer", "paths", "running", "result", "at", "id", "cli", "path", "src", "place")}
+                                       "min", "type", "what", "name", "names", "tool", "cwd", "mark", "body", "answer", "paths", "running", "result", "at", "id", "cli", "path", "src", "place", "where", "hours", "why", "words", "due", "list")}
                 self.assertNotRegex(persona.t(cfg, key, **kw), r"[{}|]", key)
         self.assertIn("в мужском роде", persona.system(he, self.home))
 

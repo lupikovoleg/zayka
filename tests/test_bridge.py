@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from zayka import config, permissions, store  # noqa: E402
 from zayka.api import Context, ZaykaError  # noqa: E402
+from zayka.brains import judge  # noqa: E402
 from zayka.modules import desktop  # noqa: E402
 from zayka.modules.desktop import folder as bridge  # noqa: E402
 
@@ -108,7 +109,7 @@ class Queue(Base):
                               ("local_1", "Полей розы", {"to": "local_2"}), ("local_1", "Полей розы", {"mode": "x"})):
             self.assertFalse(hook(sid, text, **kw))
         req = {"tool_name": "mcp__ccd_session_mgmt__send_message", "tool_input": {"session_id": "local_1", "message": "Полей розы"}}
-        with mock.patch.object(permissions, "request", return_value="no") as asked:
+        with mock.patch.object(permissions, "request", return_value="no") as asked, mock.patch.object(judge, "think", return_value=""):
             self.assertEqual(permissions.decide(req, "5-ab")["behavior"], "deny")       # ход мозга этим путём не пройдёт
             self.assertEqual(permissions.decide(req, "bridge:s")["behavior"], "allow")
             self.assertEqual(asked.call_count, 1)

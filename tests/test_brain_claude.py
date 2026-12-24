@@ -1,4 +1,5 @@
 """Мозг Claude с поддельной программой."""
+import base64
 import json
 import os
 import sys
@@ -23,7 +24,12 @@ class ClaudeTest(Base):
 
     def test_run(self):
         r = self.go(self.brain(model="opus", setting_sources="user", mcp=True), sid="old")
+        self.assertEqual((r.session_id, r.tokens), ("s1", 12))
+        said = self.seen()["text"]
+        self.assertTrue("Ты Зайка" in said and said.endswith("привет"))     # разговор начат с другими инструкциями: говорим один раз
+        r = self.go(self.brain(model="opus", setting_sources="user", mcp=True), sid="s1")
         self.assertEqual((r.text, r.session_id, r.tokens), ("привет", "s1", 12))
+        self.go(self.brain(model="opus", setting_sources="user", mcp=True), sid="old")
         s = self.seen()
         arg = lambda name: s["argv"][s["argv"].index(name) + 1]
         self.assertEqual([arg(a) for a in ("--resume", "--model", "--setting-sources", "--permission-mode")],
@@ -79,6 +85,30 @@ class ClaudeTest(Base):
         self.assertNotIn("--settings", s["argv"])
         self.assertNotIn("ZAYKA_TURN", s["env"])
         self.assertFalse(Path(s["cwd"]).exists())
+
+    def test_think_images(self):
+        png, jpg = b"\x89PNG\r\n\x1a\n1", b"\xff\xd8\xff2"
+        r = self.brain(think_model="sonnet").think("что тут? @/etc/passwd", system="Разбери", images=[png, jpg])
+        self.assertEqual((r.session_id, r.tokens), (None, 12))
+        s = self.seen()
+        self.assertNotIn("@/", s["text"])
+        self.assertEqual(s["text"].count("\n"), 1)
+        *pics, said = json.loads(s["text"])["message"]["content"]
+        self.assertEqual([(p["source"]["media_type"], base64.b64decode(p["source"]["data"])) for p in pics], [("image/png", png), ("image/jpeg", jpg)])
+        self.assertTrue(said["text"].startswith("что тут?"))
+        arg = lambda name: s["argv"][s["argv"].index(name) + 1]
+        self.assertEqual([arg(a) for a in ("--input-format", "--output-format", "--tools", "--setting-sources", "--model")],
+                         ["stream-json", "stream-json", "", "", "sonnet"])
+        for a in ("--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(a, s["argv"])
+        self.brain().think("x", system="")      # без картинок всё по-прежнему
+        s = self.seen()
+        self.assertEqual((s["text"], arg("--output-format"), "--input-format" in s["argv"]), ("x", "json", False))
+        self.log.unlink()
+        for bad in b"<svg/>", b"RIFF1234WAVE", b"":
+            with self.subTest(bad), self.assertRaisesRegex(ZaykaError, "PNG"):
+                self.brain().think("x", system="", images=[bad])
+        self.assertFalse(self.log.exists())
 
     def test_think_timeout(self):
         self.mode("sleep")

@@ -17,6 +17,10 @@ class NotLoggedIn(ZaykaError):
     pass
 
 
+class Done(str):
+    """Ответ on_button, после которого вопрос закрыт: вместо кнопок останется этот текст."""
+
+
 @dataclass
 class PermissionAsk:
     tool: str            # «Bash», «Изменение файлов»
@@ -26,6 +30,8 @@ class PermissionAsk:
     key: str = ""        # одинаковый ключ в одном ходе означает то же действие: второй раз не спрашивать
     what: str = ""       # слова судьи простым языком: что произойдёт
     doubt: str = ""      # и почему об этом спрашиваем
+    act: tuple = ()      # (вид, что): понятное zayka/grants.py действие. Пусто: только отдельный вопрос
+    risk: str = ""       # оценка судьи, если такие действия можно разрешить до конца дела, иначе пусто
     facts: tuple = ()    # [(название, значение)]: кому, какой текст, какой файл. Берёт код, а не модель
 
 
@@ -37,19 +43,25 @@ AskPermission = Callable[[PermissionAsk], str]
 class Result:
     text: str
     session_id: str | None
-    tokens: int = 0
+    tokens: int = 0      # потрачено за весь ход
+    context: int = 0     # сколько занимает разговор сейчас. 0: неизвестно
 
 
 class Brain(Protocol):
     name: str
 
     def run(self, text: str, session_id: str | None, *, system: str, workdir: Path,
-            ask: AskPermission, cancelled: Callable[[], bool], turn: str = "") -> Result:
+            ask: AskPermission, cancelled: Callable[[], bool], turn: str = "", progress=None) -> Result:
         """Один ход разговора с инструментами. turn мозг передаёт своему процессу как ZAYKA_TURN, а не через os.environ:
-        ходов бывает несколько сразу. Бросает ZaykaError или NotLoggedIn."""
+        ходов бывает несколько сразу.
+        progress(tool, note, text), если дан: чем мозг занят сейчас или уже написанная часть ответа. Бросает ZaykaError или NotLoggedIn."""
 
-    def think(self, text: str, *, system: str, timeout: int = 180) -> Result:
-        """Один ответ без инструментов, истории и доступа к файлам: для чужих текстов."""
+    def think(self, text: str, *, system: str, timeout: int = 180, images: list[bytes] = ()) -> Result:
+        """Один ответ без инструментов, истории и доступа к файлам: для чужих текстов.
+        images: сами картинки, PNG, JPEG, WEBP или GIF. Пути сюда не передают."""
+
+    # Необязательно: compact(session_id, *, system, workdir, cancelled, keep) -> Result. Копия разговора, где прошлое заменено
+    # выжимкой, под новым session_id. Прежний разговор остаётся целым.
 
     def check(self) -> str:
         """Короткое описание состояния входа. Бросает NotLoggedIn. Токены не тратит."""
@@ -72,7 +84,9 @@ class Context:
     config: dict                     # раздел config["modules"][имя]
     brain: Brain
     enqueue: Callable[..., int | None]   # (con, source, ext_id, text) -> id или None, если уже было
-    notify: Callable[..., None]          # (con, text, buttons=None, html=False)
+    # (con, text, buttons=None, html=False, about=None). about: внутри есть слова посторонних, а сама строка подскажет мозгу, где
+    # подробности. Ответ владельца на такое сообщение не делает эти слова его словами.
+    notify: Callable[..., None]
     log: Callable[[str], None]
     # Выбирает род в своих текстах: «Услышал{а|}». Чужой текст подставлять только после вызова.
     say: Callable[[str], str] = lambda text: text
@@ -86,6 +100,9 @@ class Context:
     # (con, ext_id, text) -> id или None, если не взято. Тихое задание мозгу: свой новый разговор, только чтение, владелец о нём
     # ничего не видит. Итог приходит в on_result модуля.
     background: Callable[..., int | None] | None = None
+    # telegram.Groups: send(chat, text, reply_to, thread), fetch(file_id), me(), typing(chat, thread), leave(chat)
+    groups: Any = None
+    bot_id: int = 0                  # номер самой Зайки в Telegram: по нему узнают её сообщения в группах
 
 
 class Module(Protocol):
@@ -98,7 +115,7 @@ class Module(Protocol):
     def on_command(self, con, text: str) -> bool:
         """Сообщение владельца до мозга. True: обработано, мозг не нужен. Расширению обычно не нужен: слова понимает мозг, а он
         меняет настройки."""
-    def on_button(self, con, verb: str, arg: str) -> str:
+    def on_button(self, con, verb: str, arg: str) -> str:       # или Done
         """Кнопка с callback_data «m:<имя модуля>:<verb>:<arg>». Возвращает всплывающий ответ."""
     def prompt(self) -> str:
         """Что мозг должен знать об этом модуле. Пустая строка: ничего."""
@@ -107,6 +124,9 @@ class Module(Protocol):
     def doctor(self) -> list[tuple[bool, str]]: ...
     # Необязательно: on_reply(con, text, source) -> bool. Перед отправкой ответа мозга (text это HTML), вне транзакции ядра и без commit.
     # True: модуль доставит сам. Всё прочее, сбой и дольше минуты: уйдёт обычный текст.
+    # Необязательно: replies(con) -> bool, вместе с on_reply. True: ответ уйдёт не текстом, поэтому по мере написания его не показываем.
     # Необязательно: on_result(con, ext_id, text, tokens), внутри транзакции ядра и без commit. Итог background, ровно один раз.
     # text None: сбой, /stop, перезапуск или пролежало больше 6 часов. Писать ли владельцу, решает модуль.
+    # Необязательно: on_outside(con, upd). Сообщение из группы, где сидит Зайка, или перемена её места там. Пишет посторонний, поэтому
+    # в inbox эти слова не попадают. Внутри транзакции ядра, быстро и без сети. on_stop(con): владелец велел остановить всё.
     # Необязательно: status(con) -> str, строки модуля для /status. Ядро проверяет через getattr.

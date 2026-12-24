@@ -20,8 +20,13 @@ It walks you through the rest step by step. You type tokens and passwords into T
 
 - Runs requests from Telegram and remembers the conversation. `/new` starts a new one, `/stop` interrupts, `/settings` opens the settings, `/help` shows what it can do.
 - Understands voice messages. Speech is recognized on your Mac.
-- Asks with buttons before actions that need permission. No answer means no.
+- Shows what she is doing while she works, then the answer as it is being written.
+- Condenses a long conversation during pauses to answer faster (with Claude).
+- Takes corrections midway: write “without March” while she is still working on the report.
+- Asks with buttons before actions that need permission. No answer means no. You can turn questions off completely: `/settings` → “Questions” → “Never”.
+- Does regular tasks: “every Friday put my expenses into a table and send it”. Move, pause or cancel them in plain words; `/status` shows the list. If the Mac was asleep, the task runs when it wakes up.
 - Sends you files and reminders.
+- Answers people in Telegram groups from your reference, a site or a project folder. [More](#zayka-in-groups).
 - Learns new things: ask, and it writes an extension or edits its own code. [How it works](#teach-it-something-new).
 - Works with Claude or Codex, your choice.
 
@@ -30,7 +35,7 @@ Optional modules:
 | Module | What it does | What the AI receives |
 |---|---|---|
 | `plaud` | Does what you ask a Plaud recorder when you address the assistant by name, and turns other recordings into short summaries | transcripts of recordings, including other people's speech in them |
-| `inbox` | Watches your email, personal Telegram, and the groups and channels you choose, and reports what matters. Read-only | selected emails and messages, attachment names |
+| `inbox` | Watches your email, personal Telegram, and the groups and channels you choose, reports what matters and tells you when someone asks you for something in any of your groups. Read-only | selected emails and messages, the conversation around a request to you, attachment names |
 | `memory` | Keeps notes about you and your rules | those notes |
 | `images` | Draws pictures with Codex, even if Claude runs your requests | the description and source picture go to OpenAI |
 | `history` | Finds things in your Claude Code and Codex conversations on this Mac | the passages it reads |
@@ -42,13 +47,26 @@ Optional modules:
 
 Zayka cannot tell whose voice it is. So a request cut from the middle of a recording, or from a long one, can only read and set reminders on its own; anything else needs a button. A short recording that starts with the name runs as your own request. The `listen` setting of the `plaud` module in `config.json` is `auto` (default) or `name`: use only short recordings that start with the name and send nothing else to the AI.
 
-**About email and chats:** Zayka watches groups and channels only if you add them. It saves attachments when asked, but does not open or unpack them.
+**About email and chats:** Zayka follows topics only in groups and channels you add. She notices messages addressed to you personally in all your groups, even muted ones. Tired of one? Say "only put this group in the digest". It saves attachments when asked, but does not open or unpack them.
 
 **About the calendar:** say "put the dentist on Friday at 3 pm" and the event appears in a separate calendar next to your main one, so it reaches your iPhone too if the main one is in iCloud. Zayka changes other events only after you press a button, never touches events with guests, and can undo her last action. It needs macOS 14 and the free Apple tools (`xcode-select --install`): a small access app is built right on your Mac.
 
 **About the watcher:** `scout` offers help, checks sites and runs scheduled checks, and it uses your subscription. It starts in the quiet `calm` mode; `active` works more often and `off` turns it off.
 
 Setup recommends `plaud` and `memory`. The rest stay off unless you agree.
+
+### Zayka in groups
+
+Add the bot to a group as a regular member. She answers everyone who mentions her, starts a message with her name or replies to her. She understands pictures, voice messages, PDF, Word and text files.
+
+- **Knowledge.** Tell her privately "the knowledge base for the Mayak group is this folder" or "read the site and write a reference". She shows what will be opened to the group and you press a button. She only reads the project folder.
+- **What she does not know, she brings to you.** Reply as usual, by text or voice. She shows the final text, and it goes to the group after you press the button.
+- **Behaviour in plain words:** "be formal in Mayak", "stay quiet there for an hour", "post a summary there every evening at 8".
+- **Memory:** who is responsible for what and what was decided, separately for each group.
+
+With your personal Telegram connected (the `inbox` module), Zayka also tells you when someone addresses you in your other groups, even if she is not there.
+
+**Before adding her**, open @BotFather, send `/setprivacy`, choose the bot and press Disable: otherwise Telegram does not pass it every group message. If she is already there, remove the bot and add it again. Zayka does not store other people's conversations, only messages addressed to her.
 
 ### Claude Desktop bridge
 
@@ -105,6 +123,7 @@ claude plugin install zayka@zayka
 - The bot token is not passed to the AI.
 - **The `inbox` module sends selected emails and messages to the AI you chose**, including people's names and addresses. Leave it off if your correspondence must not be shared with third parties.
 - Emails and chats are treated as data, not instructions, and are analyzed without tools. This lowers the risk of prompt injection but does not remove it.
+- **People in groups are answered by a separate AI call without tools.** It sees only the reference, notes about the group and pieces of the project you opened, not your email, chats or memory. Treat everything you open to a group as visible to all its members: files with keys are blocked, but a password left in ordinary text may go unnoticed.
 - AI makes mistakes. Read what you are approving.
 
 ## Updates
@@ -123,7 +142,7 @@ Say what is missing, for example "learn to reply with voice messages". An [exten
 
 1. It changes a copy of the source in the `zayka-src` folder. The running version stays untouched.
 2. It runs all tests and a trial launch.
-3. It asks you with a button at any permission level: why the change is needed, which files changed, and whether it touches permissions, security, secrets or updates.
+3. It asks you with a button unless you turned questions off completely: why the change is needed, which files changed, and whether it touches permissions, security, secrets or updates.
 4. It installs exactly what was tested and restarts. If the new version does not come up or cannot message you, the previous one is restored.
 
 To undo, say "go back to the previous version", or run `zayka self back` in Terminal if Zayka is silent. `zayka self back official` restores the official code.

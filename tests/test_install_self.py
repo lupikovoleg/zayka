@@ -105,6 +105,31 @@ class Self(base.Base):
         self.assertEqual(self.name(), "0.1.0")
         self.assertIn("A = 3", (self.src / "zayka/core.py").read_text())
 
+    def test_without_questions(self):
+        """Владелец выключил вопросы: правка ставится сама, а рядом с чужим текстом сначала сверка с его просьбой."""
+        from zayka.brains import judge
+        self.ok("self", "start")
+        with self.turn("telegram"):
+            config.save({**config.load(), "permissions": {"level": "free"}})
+            con = store.connect()
+            self.addCleanup(con.close)
+            with con:
+                store.put(con, "free", True)
+            self.edit()
+            self.ok("self", "check")
+            with con:
+                store.mark_seen(con, os.environ["ZAYKA_TURN"])
+            with mock.patch.object(judge, "think", return_value="DANGER\nне просил\nПоправлю себя\nONCE"):
+                self.assertNotEqual(self.run_main("self", "install", "нужно")[0], 0)
+            self.answer = None
+            with mock.patch.object(judge, "think", return_value="SAFE\nпросил\nПоправлю себя\nONCE"):
+                self.assertIn("Вопроса не будет", self.ok("self", "install", "нужно", "владельцу"))
+        with mock.patch.object(update, "busy", return_value=False):
+            self.assertEqual(self.guard()[0], 0)
+        self.assertEqual(self.name(), "0.1.0+local.1")
+        self.assertFalse([s for s in self.seen if "Поставить?" in s])
+        self.assertTrue([s for s in self.seen if "работает версия" in s])
+
     def test_no_or_silence_installs_nothing(self):
         for answer, word in (("pno", "не разрешил"), ("", "ответа не было")):
             self.answer = answer

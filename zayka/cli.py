@@ -3,7 +3,9 @@
   run                                  служба: принимать и выполнять команды
   remind "ГГГГ-ММ-ДД ЧЧ:ММ" ["текст"]  напомнить владельцу; без текста он читается из stdin
   remind list | remind cancel НОМЕР    что запланировано и отмена
+  routine add|list|when|text|now|pause|resume|remove   регулярные дела: просьба, которая выполняется по расписанию
   say ["текст"]                        написать владельцу посреди долгой работы, HTML; без текста из stdin
+  tell                                 из разговора рядом: передать слова владельца идущей работе
   forwarded [НОМЕР]                    недавно пересланные владельцем чужие сообщения
   file [--photo] ПУТЬ...               отправить владельцу файлы или картинки
   module ИМЯ ...                       команды модуля
@@ -22,7 +24,7 @@ from . import config, safe, store
 from .api import ZaykaError
 
 
-OWN_TEXT = ("memory", "images")      # остальные модули отдают мозгу чужие письма, чаты, записи и диалоги
+OWN_TEXT = ("memory", "images", "places")      # places отмечает чужое сам; остальные модули отдают мозгу чужие письма, чаты, записи и диалоги
 
 
 def remind(argv):
@@ -74,6 +76,22 @@ def say(argv):
         con.execute("UPDATE inbox SET progress=? WHERE turn=? AND status='running'", (time.time(), turn))
     con.close()
     print("отправлено владельцу")
+
+
+def tell(argv):
+    """Слова берёт код, а не мозг: до работы доходит ровно то, что написал владелец."""
+    if argv:
+        sys.exit(__doc__)
+    con = store.connect()
+    try:
+        row = con.execute("SELECT text FROM inbox WHERE turn=? AND status='running' AND lane='side' AND source='telegram'",
+                          (os.environ.get("ZAYKA_TURN", ""),)).fetchone()
+        if not row:
+            sys.exit("Это команда для разговора рядом с идущей работой.")
+        print("Передано, дойдёт перед ближайшим шагом." if store.correct(con, row[0]) else
+              "Та работа только что закончилась. Просьба уже стоит следующей, здесь её не выполняй.")
+    finally:
+        con.close()
 
 
 def forwarded(argv):
@@ -141,11 +159,14 @@ def main(argv):
         if cmd == "permission-hook":
             from . import permissions
             return permissions.hook_main()
+        if cmd == "routine":
+            from . import routines
+            return routines.main(rest)
         if cmd == "extension":
             from . import extend
             return extend.main(rest)
-        if cmd in ("remind", "say", "forwarded", "file", "module"):
-            return {"remind": remind, "say": say, "forwarded": forwarded, "file": file, "module": module}[cmd](rest)
+        if cmd in ("remind", "say", "tell", "forwarded", "file", "module"):
+            return {"remind": remind, "say": say, "tell": tell, "forwarded": forwarded, "file": file, "module": module}[cmd](rest)
         if cmd in ("setup", "doctor", "service", "update", "migrate", "self"):
             from . import install
             code = install.main(argv)

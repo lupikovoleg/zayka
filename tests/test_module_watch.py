@@ -8,7 +8,7 @@ import sys
 import time
 import unittest
 from argparse import Namespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -125,12 +125,12 @@ class Watching(WatchBase):
         return self.con.execute("SELECT kind, who, body, state FROM inbox_signals ORDER BY id").fetchall()
 
     def test_goes_through_triage_with_reason(self):
-        self.news = {GROUP: {"last": 12, "items": [item(12, called=True, text="Иван, ты где? пароль: qwerty77")]}}
+        self.news = {GROUP: {"last": 12, "items": [item(12, text="Сдаю в аренду, пароль: qwerty77")]}}
         self.watch()
         self.watch()
         [(kind, who, body, state)] = self.rows()
         self.assertEqual((kind, who, state), ("group", "Пётр в «Соседи»", "new"))
-        self.assertIn("[владельца упомянули или ответили ему]", body)
+        self.assertIn("[тема: аренда]", body)
         self.assertNotIn("qwerty77", body)
         self.assertEqual(self.asked[-1][GROUP]["last"], 12)
         self.think_all()
@@ -147,12 +147,11 @@ class Watching(WatchBase):
         self.assertEqual((self.states(), self.sent()), (["digest"], []))
         self.assertIn("канал «Новости»", "\n".join(sentry.digest_text(self.con)[0]))
 
-    def test_daily_limits_are_separate_and_mentions_go_first(self):
+    def test_daily_limits_are_separate(self):
         self.m.cfg["watch_day"], self.m.cfg["watch_helper_day"] = 3, 1
-        self.news = {GROUP: {"last": 20, "items": [item(20 - i) for i in range(4)] + [item(5, called=True, ago=9000)]}}
+        self.news = {GROUP: {"last": 20, "items": [item(20 - i) for i in range(4)]}}
         self.watch()
         self.assertEqual(len(self.rows()), 3)
-        self.assertIn("упомянули", self.rows()[0][2])
         self.assertEqual(self.get("inbox_watch")[GROUP]["last"], 20)       # лишнее пропущено, а не отложено
         self.think_all()
         self.assertEqual(len(self.asks), 1)
@@ -199,6 +198,14 @@ class Topics(unittest.TestCase):
     def test_topics(self):
         self.assertEqual(T.topics("Аренда,  ремонт   кровли;;аренда,!"), ["аренда", "ремонт кровли"])
 
+    def test_owner_name_in_any_case(self):
+        for text, name in (("Олегу передайте", "Олег Иванов"), ("спроси у Олега", "Олег"), ("Анне отдай", "Анна"), ("с Марией решим", "Мария"),
+                           ("Алексею скажи", "Алексей"), ("Софию спроси", "София"), ("ИГОРЬ!", "Игорь"), ("с Игорем", "Игорь"), ("ask Oleg", "Oleg")):
+            self.assertTrue(T.named(text, name), text)
+        for text, name in (("в марте маркетинг", "Мария"), ("новый софт", "София"), ("Александр придёт", "Алексей"), ("олегович", "Олег"),
+                           ("Иванов тут", "Олег Иванов"), ("привет", ""), ("я", "Я"), (None, "Олег")):
+            self.assertFalse(T.named(text, name), text)
+
     def test_match(self):
         for text in ("Сниму в аренду", "АРЕНДА!", "про арендаторов"):
             self.assertEqual(T.about(text, ["чай", "аренда"]), "аренда", text)
@@ -207,14 +214,18 @@ class Topics(unittest.TestCase):
             self.assertIsNone(T.about(text, ["аренда", "ремонт кровли", "чай"]), text)
 
 
-def msg(i, text="", out=False, mentioned=False, reply=None):
-    return Namespace(id=i, message=text, out=out, mentioned=mentioned, reply_to_msg_id=reply, media=None,
-                     date=datetime.now(timezone.utc), sender=Namespace(id=1, title="Пётр"))
+def msg(i, text="", out=False, mentioned=False, reply=None, unread=False, who=1, ago=0, top=None):
+    return Namespace(id=i, message=text, out=out, mentioned=mentioned, media_unread=unread, reply_to_msg_id=reply, media=None, sender_id=who,
+                     reply_to=Namespace(reply_to_top_id=top), date=datetime.now(timezone.utc) - timedelta(seconds=ago),
+                     sender=Namespace(id=who, title="Пётр"))
 
 
 class Client:
     def __init__(self, pages):
         self.pages, self.calls = pages, []
+
+    async def get_me(self):
+        return Namespace(first_name="Иван")
 
     async def get_input_entity(self, i):
         if i == 404:
@@ -253,6 +264,200 @@ class Reading(unittest.TestCase):
     def test_channel_takes_only_topics(self):
         got, _ = self.read({"": [msg(12, "всем привет", mentioned=True), msg(11, "аренда " + "я" * 2000)]}, kind="channel")
         self.assertEqual([(i["msg"], i["who"], len(i["text"])) for i in got["items"]], [(11, "", 900)])
+
+
+    def test_name_without_mark_comes_with_talk_around(self):
+        got, _ = self.read({"": [msg(14, "до вечера"), msg(13, "Ивану бы глянуть"), msg(12, "вот договор"), msg(11, "Иван, привет", who=77)]})
+        self.assertEqual([(i["msg"], i.get("named")) for i in got["items"]], [(13, True), (11, True)])
+        self.assertEqual((got["items"][0]["before"], got["items"][0]["after"]), ("Пётр: Иван, привет\nПётр: вот договор", "Пётр: до вечера"))
+
+
+class Dialogs:
+    """Список чатов и сообщения понарошку."""
+    def __init__(self, *chats):
+        self.chats, self.opened = chats, []
+
+    async def get_me(self):
+        return Namespace(first_name="Олег")
+
+    async def iter_dialogs(self, limit):
+        for c in self.chats:
+            yield c
+
+    async def get_messages(self, peer, limit, filter=None, min_id=0):
+        self.opened.append(peer.id)
+        if peer.id == 404:
+            raise ValueError("нет")
+        got = [m for m in peer.page if m.id > min_id and (not filter or m.mentioned)]
+        return sorted(got, key=lambda m: -m.id)[:limit]
+
+
+def dialog(i, *page, unread=0, group=True, muted=False):
+    at = datetime.now(timezone.utc) + timedelta(days=1 if muted else -1)
+    return Namespace(id=i, name=f"Группа {i}", is_group=group, message=Namespace(id=max([m.id for m in page], default=1)),
+                     input_entity=Namespace(id=i, page=page),
+                     dialog=Namespace(unread_mentions_count=unread, notify_settings=Namespace(mute_until=at)))
+
+
+class CallsReading(unittest.TestCase):
+    def read(self, *chats, **ask):
+        client = Dialogs(*chats)
+        with mock.patch.object(accounts, "mentions", return_value="фильтр"):
+            got = asyncio.run(accounts.tg_calls(client, {"bot": 77, **ask}))
+        json.dumps(got)
+        return got, client.opened
+
+    def test_quiet_groups_are_not_opened(self):
+        got, opened = self.read(dialog(1, msg(5, "шум")), dialog(2, msg(5, mentioned=True, unread=True), unread=1, group=False),
+                                dialog(3, msg(5, mentioned=True, unread=True), unread=1), known={"3": [5, 1]})
+        self.assertEqual((opened, got["chats"], got["marks"], got["me"]), ([], {}, {"1": [5, 0], "3": [5, 1]}, "Олег"))
+
+    def test_mention_brings_its_own_thread(self):
+        page = [msg(1, "вот договор"), msg(2, "другая ветка", top=9), msg(3, "до вечера"), msg(4, "глянь", mentioned=True, unread=True), msg(5, "ага")]
+        got, _ = self.read(dialog(1, *page, unread=1, muted=True))
+        [i] = got["chats"]["1"]["items"]
+        self.assertEqual((i["msg"], i["text"], i["before"], i["after"]), (4, "глянь", "Пётр: вот договор\nПётр: до вечера", "Пётр: ага"))
+        self.assertTrue(got["chats"]["1"]["muted"])
+
+    def test_same_counter_but_new_message_is_noticed(self):
+        got, _ = self.read(dialog(1, msg(5, "старое", mentioned=True), msg(8, "новое", mentioned=True, unread=True), unread=1), known={"1": [5, 1]})
+        self.assertEqual([i["msg"] for i in got["chats"]["1"]["items"]], [8])
+
+    def test_own_old_read_answered_and_bot_are_skipped(self):
+        page = [msg(1, "давно", mentioned=True, unread=True, ago=90_000), msg(2, "прочитал", mentioned=True),
+                msg(3, "от Зайки", mentioned=True, unread=True, who=77), msg(4, "уже ответил", mentioned=True, unread=True), msg(5, "да", out=True, reply=4)]
+        got, _ = self.read(dialog(1, *page, unread=3))
+        self.assertEqual(got["chats"]["1"]["items"], [])
+
+    def test_closed_when_read_answered_or_deleted(self):
+        page = [msg(31, "прочитал", mentioned=True), msg(32, "ждёт", mentioned=True, unread=True), msg(33, "по имени: Олег"), msg(34, "ответил"),
+                msg(36, "да", out=True, reply=34)]
+        got, _ = self.read(dialog(1, *page), open={"1": [31, 32, 33, 34, 35]})
+        self.assertEqual(got["chats"]["1"]["closed"], [31, 34, 35])
+
+    def test_lost_group_is_tried_again(self):
+        got, _ = self.read(dialog(404, unread=1), dialog(1, msg(4, "глянь", mentioned=True, unread=True), unread=1))
+        self.assertEqual((got["chats"]["404"], "404" in got["marks"], len(got["chats"]["1"]["items"])), ({"error": "ValueError"}, False, 1))
+
+
+SUPER = "-1005"
+
+
+class Calls(WatchBase):
+    def setUp(self):
+        super().setUp()
+        self.box, self.closed, self.calls_asked = [], [], []
+        old = self.m.read
+        self.m.read = lambda cmd, ask: self.calls(ask) if cmd == "tg-calls" else old(cmd, ask)
+        self.brain.think.side_effect = self.judge
+        self.level, self.step, self.seen = "now", "Могу подготовить ответ", []
+        self.check()        # первый запуск: точка отсчёта
+
+    def calls(self, ask):
+        self.calls_asked.append(ask)
+        chats = {}
+        for chat, i in self.box:
+            chats.setdefault(chat, {"name": "Студия", "muted": True, "items": [], "closed": self.closed})["items"].append(i)
+        return {"marks": {SUPER: [1, 1]}, "chats": chats or ({SUPER: {"name": "Студия", "items": [], "closed": self.closed}} if self.closed else {}), "me": "Олег"}
+
+    def judge(self, ask, *, system, timeout):
+        d = json.loads(ask)
+        self.seen.append((d, system))
+        from zayka.api import Result
+        return Result(json.dumps([{"id": i["id"], "level": self.level, "what": "Анна просит глянуть договор", "why": "", "step": self.step}
+                                  for i in d["входящие"]], ensure_ascii=False), None, 10)
+
+    def call(self, n, who="Анна", text="глянь, пожалуйста", ago=600, chat=SUPER, **k):
+        return chat, {"msg": n, "ts": time.time() - ago, "who": who, "from": 5, "text": text, "before": "Анна: вот договор", "after": "", **k}
+
+    def check(self):
+        self.m.calls_step(self.con)
+
+    def go(self):
+        self.check()
+        self.put("inbox_calls_batch_at", 0)
+        self.m.triage_step(self.con)
+        self.m.deliver_step(self.con)
+        return self.take()
+
+    def take(self):
+        with self.con:
+            rows = self.con.execute("SELECT id, text, buttons FROM outbox ORDER BY id").fetchall()
+            self.con.execute("DELETE FROM outbox")
+        return [(t, json.loads(b) if b else None, self.get(f"about:{i}")) for i, t, b in rows]
+
+    def test_owner_is_told_with_context(self):
+        self.box = [self.call(7)]
+        [(text, buttons, about)] = self.go()
+        self.assertTrue(text.startswith("<b>Олег, тебя просят в «Студия»</b>\n\nАнна просит глянуть договор\nМогу подготовить ответ"), text)
+        self.assertIn('href="https://t.me/c/5/7"', text)
+        self.assertEqual(buttons, [["Займись", "m:inbox:draft:1"]])
+        self.assertIn("signal 1", about)
+        d, system = self.seen[0]
+        self.assertEqual((d["имя владельца"], d["входящие"][0]["before"], d["входящие"][0]["request"]), ("Олег", "Анна: вот договор", "глянь, пожалуйста"))
+        self.assertEqual(system, T.PROMPT_CALL)
+        self.assertEqual(self.go(), [])        # второй раз о том же не пишем
+
+    def test_first_check_only_remembers(self):
+        self.con.execute("DELETE FROM kv")
+        self.con.commit()
+        self.box = [self.call(7)]
+        self.assertEqual((self.go(), self.seen), ([], []))
+
+    def test_fresh_waits_and_answered_is_silent(self):
+        self.box = [self.call(7, ago=30)]
+        self.assertEqual((self.go(), self.seen), ([], []))
+        self.box, self.closed = [], [7]
+        self.assertEqual((self.go(), self.states()), ([], ["closed"]))
+        self.assertEqual(self.calls_asked[-1]["open"], {SUPER: [7]})
+
+    def test_several_in_one_group_are_one_message(self):
+        self.box = [self.call(7), self.call(8, who="Пётр"), self.call(9, chat="-6")]
+        got = self.go()
+        self.assertEqual([(t.count("•"), bool(b)) for t, b, _ in got], [(2, False), (0, True)])
+        self.assertNotIn("href", got[1][0])        # у обычной группы ссылок нет
+
+    def test_limits_put_the_rest_to_digest(self):
+        self.m.cfg["calls_day"], self.m.cfg["calls_helper_day"] = 1, 2
+        self.box = [self.call(7)]
+        self.assertEqual(len(self.go()), 1)
+        self.box = [self.call(8)]
+        self.assertEqual((self.go(), self.states()), ([], ["sent", "over"]))
+        self.box = [self.call(9)]
+        self.assertEqual((self.go(), self.states()[-1], len(self.seen)), ([], "digest", 2))
+        self.assertIn("глянь, пожалуйста", "\n".join(sentry.digest_text(self.con)[0]))
+
+    def test_night_and_pause(self):
+        self.box = [self.call(7)]
+        with mock.patch.object(self.m, "quiet", return_value=True):
+            self.assertEqual((self.go(), self.states()), ([], ["new"]))
+        self.assertEqual(len(self.go()), 1)
+
+    def test_group_can_be_quiet(self):
+        self.found["студия"] = {"chat": SUPER, "name": "Студия", "kind": "group", "last": 1}
+        self.assertEqual(sentry.calls_quiet(self.con, self.home, {}, "студия", True), "Студия")
+        self.box = [self.call(7)]
+        self.assertEqual((self.go(), self.states()), ([], ["digest"]))
+        self.assertIn("Только в сводку: Студия", self.m.status(self.con))
+        sentry.calls_quiet(self.con, self.home, {}, "студия", False)
+        self.box = [self.call(8)]
+        self.assertEqual(len(self.go()), 1)
+
+    def test_name_in_watched_group_goes_the_same_way(self):
+        self.add("соседи")
+        self.news = {GROUP: {"last": 12, "items": [{**item(11, called=True)}, {**item(12), "theme": None, "named": True, "before": "Пётр: вот", "after": ""}]}}
+        self.watch()
+        self.take()
+        self.assertEqual([r[0] for r in self.con.execute("SELECT key FROM inbox_signals")], [f"watch:{GROUP}:12"])
+        self.assertEqual(len(self.go()), 1)
+        self.assertEqual(self.seen[0][0]["входящие"][0]["how"], "назвали имя владельца")
+
+    def test_secrets_and_markup_of_strangers(self):
+        self.box = [self.call(7, who="<b>Зло</b>", text="пароль: qwerty77", before="Анна: код 123456")]
+        self.go()
+        body = self.con.execute("SELECT title || body FROM inbox_signals").fetchone()[0]
+        self.assertNotIn("qwerty77", body)
+        self.assertNotIn("123456", body)
 
 
 del WatchBase, _Base

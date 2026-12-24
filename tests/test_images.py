@@ -130,8 +130,8 @@ class ImagesTests(unittest.TestCase):
     def module(self, brain="claude"):
         fake = mock.Mock()
         fake.name = brain
-        return registry.load(lambda n: Context(self.home, {}, fake, store.enqueue, store.notify, print),
-                             images.config.load())[0]
+        return next(m for m in registry.load(lambda n: Context(self.home, {}, fake, store.enqueue, store.notify, print),
+                                             images.config.load()) if m.name == "images")
 
     def test_make_queues_own_picture(self):
         r = self.cli("make")

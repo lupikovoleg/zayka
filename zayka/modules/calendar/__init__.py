@@ -759,7 +759,13 @@ def cli(argv):
         if a.cmd == "change":
             extra = {"start": a.start, "end": a.end, "zone": a.zone, "rule": a.repeat}
             op.update(set={**given(a), **{k: v for k, v in extra.items() if v is not None}}, said=said)
-        print(perform(con, op, notify=store.notify))
+        from ...brains import judge
+        row = con.execute("SELECT was FROM calendar_items WHERE id=?", (op["item"],)).fetchone()
+        name = json.loads(row[0]).get("title", "") if row and row[0] else ""
+        go = judge.alone(con, f"Календарь, событие «{name}»: {json.dumps({k: v for k, v in op.items() if k != 'said'}, ensure_ascii=False)}")
+        if go is False:
+            raise ZaykaError(persona.t(cfg, "alone_no"))
+        print(perform(con, op, bool(go), store.notify))
     finally:
         con.close()
 

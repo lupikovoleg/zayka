@@ -37,11 +37,13 @@ WORD = r"""(?:'[^']*'|"[^"$`\\]*"|(?:~/)?[\w./:@%+,-]+)"""
 # нет ни у кого: ходу сторожа доступны только они, без записи и без вопросов владельцу.
 READ = {"history": "list|search|read", "memory": "list|read|search", "scout": "show|list|task list|watch list|watch show|level$",
         "plaud": "list|search|read", "inbox": "tg-waiting|tg-read|tg-search|mail-list|mail-search|mail-read|signal|watch list",
-        "calendar": "list|find"}
-WRITE = {"memory": "save", "desktop": "status|result|cancel", "images": "make"}
+        "calendar": "list|find", "places": "list|show|log|facts$"}
+WRITE = {"memory": "save", "desktop": "status|result|cancel", "images": "make",
+         # Сами решают, хватит ли слов владельца, а всё остальное показывают ему карточкой с кнопкой.
+         "places": "manner|about|project|digest|draft|pause|resume|leave|forget"}
 # Скачивают чужие файлы или меняют дела сторожа, поэтому только в ходе самого владельца. Дела проверяют это ещё раз
 # сами (owner_only), а о каждом новом владельцу приходит сообщение с отменой.
-OWNER = {"inbox": "tg-files|tg-photos|mail-files|watch add|watch remove",
+OWNER = {"inbox": "tg-files|tg-photos|mail-files|watch add|watch remove|calls loud",
          "scout": "task add|task remove|task pause|task resume|watch add|watch remove"}
 OWNERS = ("telegram", "plaud")
 PART = "plaud-part"     # команда из середины записи: её мог сказать посторонний, поэтому всё, кроме чтения, с кнопкой
@@ -110,7 +112,13 @@ def owner_only(con) -> None:
 
 
 def own(command: str, codex: bool = False, cwd: str = "", who: str = "") -> bool:
-    """Ровно одна безобидная команда Зайки, без подстановок и перенаправлений. who: источник хода из inbox.
+    """Ровно одна безобидная команда Зайки. who: источник хода из inbox."""
+    args = words_of(command, codex, cwd)
+    return bool(args) and permitted(args, cwd, who)
+
+
+def words_of(command: str, codex: bool = False, cwd: str = "") -> list | None:
+    """Слова команды Зайки, если в строке ровно одна она, без подстановок и перенаправлений.
     Обёртка оболочки допустима только от Codex: у Claude строку целиком раскрывает его собственная оболочка."""
     if codex:
         command = unwrap(command)
@@ -121,13 +129,13 @@ def own(command: str, codex: bool = False, cwd: str = "", who: str = "") -> bool
     if doc:
         lines = rest.removesuffix("\n").split("\n")
         if doc[2] not in lines or lines.index(doc[2]) != len(lines) - 1:
-            return False
+            return None
         command = doc[1]
     name = next((n for n in (persona.cli_command(), SHORT) if re.fullmatch(re.escape(n) + f"(?: {WORD})+", command)), None)
     try:
-        return bool(name) and (name != SHORT or ours(cwd)) and permitted(shlex.split(command[len(name):]), cwd, who)
+        return shlex.split(command[len(name):]) if name and (name != SHORT or ours(cwd)) else None
     except ValueError:
-        return False
+        return None
 
 
 def permitted(args: list, cwd: str, who: str) -> bool:
@@ -173,8 +181,12 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
         return not guard and who != PART and (not rest or len(rest) == 1 and rest[0].isdigit())
     if cmd == "remind":
         return bool(rest) and (not guard or rest == ["list"]) and (who != PART or rest[0] != "cancel")
+    if cmd == "routine":        # чьё это дело, команда проверит и сама
+        return rest == ["list"] or bool(rest) and who in OWNERS
     if cmd == "say":
         return not guard
+    if cmd == "tell":           # передаёт дословно сообщение самого владельца, и только из разговора рядом
+        return not rest and who in ("telegram", "mixed")
     if cmd == "file":
         paths = [a for a in rest if a != "--photo"]
         return not guard and who != PART and bool(paths) and all(safe.free(p, cwd, cfg) for p in paths)
@@ -199,6 +211,8 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
         return tail[0] == "add" or who in OWNERS and tail[0] in ("change", "remove", "undo")
     if guard or who == PART:
         return False
+    if name == "inbox" and tail[:2] == ["calls", "quiet"]:
+        return who in (*OWNERS, "mixed")
     if listed(OWNER):
         return who in OWNERS
     if not listed(WRITE):
@@ -206,6 +220,8 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
     keys = [a for a in tail[1:] if a.startswith("-")]
     if name == "memory":        # правило поведения и любой незнакомый ключ: только с вопросом
         return not keys
+    if name == "places":
+        return all(k in ("--signal", "--off") for k in keys)
     if name == "images":        # картинка для правки только из рабочей папки
         for n, a in enumerate(tail):
             if a == "--ref" and (n + 1 >= len(tail) or not safe.free(tail[n + 1], cwd, cfg)) \
@@ -219,7 +235,7 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
 READERS = set("ls cat head tail wc grep egrep fgrep pwd stat file du df uname whoami basename dirname cut tr echo cmp cksum "
               "md5 shasum nl date diff id true".split())
 # Ещё несколько, но только в читающем виде: иначе на каждую ждали бы судью.
-CAREFUL = {"sed": r"-n '?[\d,$]+p'?( [^-].*)?", "git": r"(-C \S+ )?(status|log|diff|show)( (?!--(output|ext|textconv|open)|-O).*)?",
+CAREFUL = {"sed": r"-n '?[\d,$]+p(;[\d,$]+p)*'?( [^-].*)?", "git": r"(-C \S+ )?(status|log|diff|show)( (?!--(output|ext|textconv|open)|-O).*)?",
            "find": r"(?!.*-(exec|ok|delete|fprint|fls)).*"}
 SEARCH = {"grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack"}
 
@@ -240,7 +256,7 @@ def parts(command: str) -> list[list[str]] | None:
         elif c in "'\"":
             quote = c
         elif c == "\n":         # то же, что «;», а пустая строка ничего не значит
-            c = "" if re.search(r";\s*$", clean) else " ; "
+            c = "" if clean[-200:].rstrip().endswith(";") else " ; "
         elif c in "$`\\!\r{}()<>#^[]" or command.startswith("**", i) or c == "~" and command[i + 1:i + 2] not in ("", "/", " ") \
                 or c == "=" and (not clean or clean[-1] in " \t|&;"):
             return None
@@ -488,8 +504,9 @@ def stop(p: subprocess.Popen, known: dict | None = None, grace: float = 1.5) -> 
         pass
 
 
-def communicate(p: subprocess.Popen, text: str, cancelled, limit: float, waiting=None, alive=False) -> tuple[str, str]:
-    """Отдать text в stdin, собрать вывод. waiting(): правда, пока ждём человека, это время не считается."""
+def communicate(p: subprocess.Popen, text: str, cancelled, limit: float, waiting=None, alive=False, line=None) -> tuple[str, str]:
+    """Отдать text в stdin, собрать вывод. waiting(): правда, пока ждём человека, это время не считается.
+    line(строка): вывод разбирается по мере поступления, а сохраняется только то, на что он вернул правду."""
     got: dict[str, list[str]] = {"out": [], "err": []}
 
     def write():
@@ -501,6 +518,10 @@ def communicate(p: subprocess.Popen, text: str, cancelled, limit: float, waiting
 
     def read(name, stream):
         try:
+            if line and name == "out":
+                for one in stream:
+                    if line(one):
+                        got[name].append(one)
             while chunk := stream.read(65536):
                 got[name].append(chunk)
         except (OSError, ValueError):

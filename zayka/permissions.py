@@ -23,6 +23,11 @@ BRIDGE = "bridge:"  # ход моста из Claude Desktop: не связан �
 BLANK = set("\u115f\u1160\u2800\u3164\uffa0\u034f\u180b\u180c\u180d")
 
 
+def free(con, who):
+    """Владелец сам включил «никогда не спрашивать». Одной строки в настройках мало: отметку в базе ставит только его кнопка."""
+    return who in ("telegram", "plaud", "mixed", "plaud-part") and config.load()["permissions"].get("level") == "free" and store.get(con, "free") is True
+
+
 def visible(text):
     """Невидимые символы показываем кодами, чтобы ими нельзя было спрятать часть команды."""
     def one(c):
@@ -67,7 +72,7 @@ def facts(req):
     if isinstance(inp.get("command"), str):
         m = re.search(r"module\s+desktop\s+send\b(?:\s+--to\s+('[^']*'|\"[^\"]*\"|\S+))?[^\n]*?(?:<<'(\w+)'\n(.*)\n\2\s*)?$", inp["command"], re.S)
         if m:
-            out = [(t("fact_session"), m[1].strip("'\""))] * bool(m[1]) + [(t("fact_text"), m[3])] * bool(m[3])
+            out = [(t("fact_session"), (m[1] or "").strip("'\""))] * bool(m[1]) + [(t("fact_text"), m[3])] * bool(m[3])
         return tuple(out)
     path = inp.get("file_path") or inp.get("notebook_path")
     if isinstance(path, str):
@@ -92,7 +97,7 @@ def titles():
         con.close()
 
 
-def render(ask, turn=""):
+def render(ask, turn="", offer=""):
     """Вопрос для обычного человека: что произойдёт и почему спрашиваем. Команды и код только в «Подробнее»."""
     cfg = config.load()
     t = lambda key, **kw: persona.t(cfg, key, **kw)
@@ -108,7 +113,7 @@ def render(ask, turn=""):
         left -= len(shown)
         out.append(f"{name}: " + (f"<blockquote>{html.escape(shown, quote=False)}{'…' * (len(shown) < len(visible(str(value))))}</blockquote>"
                                   if len(shown) > 80 or "\n" in shown else html.escape(shown, quote=False)))
-    return "\n".join(out) + f"\n\n<b>{t('perm_why')}</b> {line(ask.doubt, 200) or t('perm_unchecked')}"
+    return "\n".join(out) + f"\n\n<b>{t('perm_why')}</b> {line(ask.doubt, 200) or t('perm_unchecked')}" + f"\n\n{offer}" * bool(offer)
 
 
 # ---------- подробности ----------
@@ -146,8 +151,9 @@ def send_details(con, nonce):
     return True
 
 
-def buttons(cfg, nonce, yes="perm_yes", no="perm_no"):
-    return [[persona.t(cfg, yes), f"pyes:{nonce}"], [persona.t(cfg, no), f"pno:{nonce}"], [persona.t(cfg, "perm_more"), f"pinfo:{nonce}"]]
+def buttons(cfg, nonce, yes="perm_yes", no="perm_no", series=False):
+    return [[persona.t(cfg, yes), f"pyes:{nonce}"], [persona.t(cfg, no), f"pno:{nonce}"],
+            *[[persona.t(cfg, "perm_series"), f"pall:{nonce}"]] * series, [persona.t(cfg, "perm_more"), f"pinfo:{nonce}"]]
 
 
 def request(con, ask: PermissionAsk, turn: str, wait=None) -> str:
@@ -163,7 +169,16 @@ def request(con, ask: PermissionAsk, turn: str, wait=None) -> str:
 
 def _request(con, ask, turn, wait):
     cfg, start, nonce = config.load(), time.time(), secrets.token_hex(12)
-    text, key = render(ask, turn), ask.key or nonce
+    key, folder = ask.key or nonce, None
+    from . import grants
+    if ask.act and not con.execute("SELECT 1 FROM perms WHERE turn=? AND key=?", (turn, key)).fetchone():
+        try:
+            if grants.covered(con, turn, ask):
+                return "yes"
+            folder = grants.scope(con, turn, ask)
+        except (OSError, ValueError, RuntimeError):     # странный путь: обычный вопрос
+            folder = None
+    text = render(ask, turn, grants.words(ask, turn, folder) if folder is not None else "")
     con.execute("BEGIN IMMEDIATE")
     changes = con.total_changes
     with con:
@@ -181,14 +196,15 @@ def _request(con, ask, turn, wait):
         else:
             keep_details(nonce, f"{persona.t(cfg, 'perm_where', cwd=ask.cwd or '?')}\n\n{ask.body}")
             con.execute("INSERT INTO perms VALUES(?,?,?,'open',?)", (nonce, turn, key, start))
-            store.notify(con, text, buttons(cfg, nonce), html=True)
+            grants.offer(con, nonce, turn, ask, folder)
+            store.notify(con, text, buttons(cfg, nonce, series=folder is not None), html=True)
     while True:
         with con:
             con.execute("UPDATE perms SET alive=? WHERE nonce=? AND state='open'", (time.time(), nonce))
             if time.time() - start >= wait and con.execute(
                     "UPDATE perms SET state='expired' WHERE nonce=? AND state='open'", (nonce,)).rowcount \
                     and not turn.startswith(BRIDGE):    # там могли ответить и в окне Claude, а мы об этом не узнаём
-                store.notify(con, persona.t(cfg, "perm_expired"))
+                store.notify(con, persona.t(cfg, "perm_expired", what=line(ask.what or ask.why or ask.tool, 300)), html=True)
             state = con.execute("SELECT state FROM perms WHERE nonce=?", (nonce,)).fetchone()[0]
         if state != "open":
             return state if state in ("yes", "no") else "expired"
@@ -196,14 +212,26 @@ def _request(con, ask, turn, wait):
 
 
 def press(con, verb, nonce):
-    """Нажатие кнопки внутри транзакции вызывающего. False: вопрос уже закрыт."""
-    return bool(con.execute("UPDATE perms SET state=? WHERE nonce=? AND state='open' AND alive>?",
-                            ({"pyes": "yes", "pno": "no"}[verb], nonce, time.time() - ALIVE)).rowcount)
+    """Нажатие кнопки внутри транзакции вызывающего. False: вопрос уже закрыт. Строка: разрешено всё это дело."""
+    if not con.execute("UPDATE perms SET state=? WHERE nonce=? AND state='open' AND alive>?",
+                       ("no" if verb == "pno" else "yes", nonce, time.time() - ALIVE)).rowcount:
+        return False
+    from . import grants
+    if verb == "pno":
+        grants.refused(con, nonce, con.execute("SELECT turn FROM perms WHERE nonce=?", (nonce,)).fetchone()[0])
+    return grants.press(con, nonce) if verb == "pall" else True
+
+
+def over(con, turn=None, kind=None):
+    """Конец разрешений «в этом деле»: у одного хода, а без него у всех."""
+    con.execute("UPDATE grants SET state='over', body='' WHERE state!='over' AND (? IS NULL OR turn=?) AND (? IS NULL OR kind=?)",
+                (turn, turn, kind, kind))
 
 
 def cancel(con, turn=None):
     """Закрывает отказом открытые вопросы этого хода, а без хода вообще все, вместе с мостом."""
     con.execute("UPDATE perms SET state='expired' WHERE state='open' AND (? IS NULL OR turn=?)", (turn, turn))
+    over(con, turn)
 
 
 def is_open(con, nonce):
@@ -251,13 +279,19 @@ def describe(req):
     return body + (f"\n\n{json.dumps(rest, ensure_ascii=False, indent=1)}" if rest else ""), why
 
 
-def decide(req, turn, words=None):
-    """words: (почему, что произойдёт) от судьи. Без них спросим его сами: решение уже принято, нужны только слова."""
+def alone(why, _what="", silent=""):
+    """Отказ вместо вопроса: режим без вопросов, а действие мог подсказать чужой текст. silent: проверка сломалась, никто никого не подозревает."""
+    return {"behavior": "deny", "message": persona.t(config.load(), "hook_down") if silent else persona.t(config.load(), "hook_alone", why=why)}
+
+
+def decide(req, turn, words=None, fixed=True):
+    """words: (почему, что произойдёт, риск) от судьи, fixed: вопроса требует код. Без них спросим его сами: решение уже принято, нужны только слова."""
     deny = lambda key: {"behavior": "deny", "message": persona.t(config.load(), key)}
     if not turn:
         return deny("hook_error")
     if req["tool_name"] in ("AskUserQuestion", "ExitPlanMode"):
         return deny("hook_question")
+    from . import grants
     body, why = describe(req)
     con = store.connect()
     try:
@@ -268,9 +302,18 @@ def decide(req, turn, words=None):
                 return {"behavior": "allow"}
         cwd = str(req.get("cwd") or "")
         if words is None:
-            from .brains import judge
-            words = judge.settle(turn, "", req["tool_name"], body, cwd, True)[1:]
-        answer = request(con, PermissionAsk(req["tool_name"], body, why, cwd, hook_key(con, turn, req), words[1], words[0], facts(req)), turn)
+            from .brains import allow, common, judge
+            fixed = allow.verdict(req, common.source(turn), store.seen(con, turn)) in ("ask", "deny")
+            act = grants.act(req["tool_name"], req.get("tool_input") or {}, cwd, fixed)
+            free = turn.startswith(BRIDGE) and grants.free(act, cwd)
+            bridge = turn.startswith(BRIDGE)
+            got, *words = judge.settle(turn, "" if bridge else common.source(turn), req["tool_name"], body, cwd, not free, why)
+            if not bridge and got != "ask":
+                return {"behavior": "allow"} if got == "safe" else alone(*words)
+            if free and got == "safe" and grants.passed(con, turn, words[1]):
+                return {"behavior": "allow"}
+        act = grants.act(req["tool_name"], req.get("tool_input") or {}, cwd, fixed)
+        answer = request(con, PermissionAsk(req["tool_name"], body, why, cwd, hook_key(con, turn, req), words[1], words[0], act, words[2], facts(req)), turn)
     finally:
         con.close()
     return {"behavior": "allow"} if answer == "yes" else deny("hook_no" if answer == "no" else "hook_expired")

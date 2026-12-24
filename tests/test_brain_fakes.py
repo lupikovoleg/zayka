@@ -60,6 +60,10 @@ def item(when, **i): note("item/" + when, item=i)
 CMD = "item/commandExecution/requestApproval"
 def turn(text):
     if mode == "die": sys.exit()
+    if mode in ("steer", "late steer"):
+        while (m := recv()).get("method") != "turn/steer": pass
+        send({"id": m["id"], **({"error": {"code": -32600, "message": "no active turn to steer"}} if mode == "late steer" else {"result": {"turnId": "u1"}})})
+        text = m["params"]["input"][0]["text"]
     if mode == "sleep":
         c = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
         open(os.environ["FAKE_LOG"] + ".pid", "w").write(str(c.pid)); recv()

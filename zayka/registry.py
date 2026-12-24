@@ -97,6 +97,13 @@ def button(modules, con, data):
     return None
 
 
+def told(modules, hook, con, *args):
+    """Необязательные on_outside и on_stop."""
+    for m in modules:
+        if call := getattr(m, hook, None):
+            guarded(m.name, None, lambda: call(con, *args), con)
+
+
 def result(modules, con, name, ext_id, text, tokens):
     """Итог тихого задания модулю, который его дал."""
     for m in modules:
@@ -116,6 +123,11 @@ def statuses(modules, con):
 
 def prompts(modules):
     return [p for m in modules if (p := guarded(m.name, "", m.prompt))]
+
+
+def replies(modules, con):
+    """Уйдёт ли ответ не текстом. Тогда по мере написания его не показываем."""
+    return any(guarded(m.name, False, lambda: m.replies(con)) is True for m in modules if getattr(m, "replies", None))
 
 
 def reply(modules, text, source):

@@ -1,4 +1,5 @@
 """Мозг Codex с поддельным app-server."""
+import base64
 import json
 import os
 import shlex
@@ -8,7 +9,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
-from zayka import persona
+from zayka import persona, store
 from zayka.api import NotLoggedIn, ZaykaError
 from zayka.brains import Cancelled, codex, common, create
 
@@ -42,11 +43,28 @@ class CodexTest(Base):
             self.assertIs(p["config"]["features.memories"], False)
         self.assertEqual(self.go(b, "я" * 500_000).text, "500000")
 
+    def test_correction_goes_into_the_running_turn(self):
+        for mode, left in (("steer", 0), ("late steer", 1)):
+            with self.subTest(mode):
+                self.live("7-abc")
+                con = store.connect()
+                self.assertTrue(store.correct(con, "без марта"))
+                self.mode(mode)
+                r = self.go(self.brain(), turn="7-abc")
+                p = self.sent("turn/steer")[-1]
+                self.assertEqual((p["threadId"], p["expectedTurnId"]), ("t1", "u1"))
+                self.assertIn(f"<owner-{store.owner_mark(con)}>\nбез марта\n", r.text if left == 0 else p["input"][0]["text"])
+                self.assertEqual(con.execute("SELECT count(*) FROM corrections WHERE NOT given").fetchone()[0], left)
+                with con:
+                    con.execute("DELETE FROM corrections"), con.execute("DELETE FROM inbox")
+                con.close()
+
     def test_same_action_once(self):
         self.mode("twice")
         asks = []
         self.go(self.brain(), ask=lambda a: asks.append(a) or ("yes" if a.body == "touch a" else "expired"))
         self.assertEqual([a.body for a in asks], ["touch a", "rm b"])
+        self.assertEqual(asks[0].act, ("bash", "touch a"))      # «в этом деле» предлагает ядро, и только для обычных команд
         self.assertEqual(asks[0].key, "i1")
         self.assertNotEqual(asks[1].key, "i1")
         self.assertEqual([self.sent()[i]["decision"] for i in "abc"], ["accept", "accept", "decline"])
@@ -61,6 +79,7 @@ class CodexTest(Base):
         asks = []
         self.go(self.brain(), ask=lambda a: asks.append(a) or "yes")
         self.assertEqual([(a.tool, a.body) for a in asks], [("Изменение файлов", "Создать /w/n.txt\n+привет")])
+        self.assertEqual(asks[0].act, ())
         self.assertEqual([self.sent()[i]["decision"] for i in "ab"], ["accept", "decline"])
 
     def test_other_requests_refused(self):
@@ -104,6 +123,25 @@ class CodexTest(Base):
         self.mode("twice")
         self.brain().think("x", system="")
         self.assertEqual({self.sent()[i]["decision"] for i in "abc"}, {"decline"})
+
+    def test_think_images(self):
+        gif = b"GIF89a1"
+        self.assertEqual(self.brain().think("что тут?", system="", images=[gif, b"RIFF1234WEBP"]).text, "что тут?")
+        said, *pics = self.sent("turn/start")[0]["input"]
+        self.assertEqual(said, {"type": "text", "text": "что тут?"})
+        self.assertEqual(pics[0], {"type": "image", "url": "data:image/gif;base64," + base64.b64encode(gif).decode()})
+        self.assertTrue(pics[1]["url"].startswith("data:image/webp;"))
+        config = self.sent("thread/start")[0]["config"]
+        self.assertEqual(config["permissions"]["zayka"]["filesystem"][str(Path.home())], "deny")
+        self.assertIs(config["features.view_image"], False)
+        self.mode("tool")
+        with self.assertRaisesRegex(ZaykaError, "инструмент"):
+            self.brain().think("x", system="", images=[gif])
+        self.mode("")
+        self.log.unlink()
+        with self.assertRaisesRegex(ZaykaError, "PNG"):
+            self.brain().think("x", system="", images=[b"/etc/passwd"])
+        self.assertFalse(self.log.exists())
 
     def test_think_needs_profile(self):
         self.mode("old")

@@ -1,6 +1,7 @@
 """Codex: один процесс `codex app-server` на ход, JSON-RPC построчно через stdio."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -13,8 +14,9 @@ import time
 from pathlib import Path
 
 from ..api import NotLoggedIn, PermissionAsk, Result, ZaykaError
-from .. import config, permissions, persona
+from .. import config, permissions, persona, store
 from . import common, judge
+from .claude import media
 
 APPS = [f"/Applications/{app}.app/Contents/Resources/{path}" for app in ("ChatGPT", "Codex")
         for path in ("codex-cli/bin/codex", "codex")]
@@ -58,7 +60,8 @@ REFUSE = {
 class Server:
     """Процесс app-server. Читает отдельный поток, вопросы владельцу задаёт другой: ход при этом не замирает."""
 
-    def __init__(self, exe: str, cwd, env: dict, ask=None, cancelled=lambda: False, limit: float = common.TURN_LIMIT, turn=""):
+    def __init__(self, exe: str, cwd, env: dict, ask=None, cancelled=lambda: False, limit: float = common.TURN_LIMIT, turn="", progress=None):
+        self.progress = progress or (lambda *a: None)
         self.turn_id, self.who = turn, ""      # чей ход: владельца, модуля или сторожа
         self.ask, self.cancelled = ask, cancelled
         self.inbox, self.asks = queue.Queue(), queue.Queue()
@@ -223,7 +226,9 @@ class Server:
         key = item
         if self.first.setdefault(item, what) != what:
             key += ":" + hashlib.sha256(repr(what).encode()).hexdigest()[:12]
-        return PermissionAsk(tool=tool, body=body, why=why, cwd=cwd, key=key)
+        # До конца дела разрешаем только обычные команды: у правок файлов, ввода и доступа в сеть вопрос каждый раз свой.
+        plain = tool == "Bash" and kind == "command" and not net
+        return PermissionAsk(tool=tool, body=body, why=why, cwd=cwd, key=key, act=("bash",) if plain else ())
 
     def asking(self):
         while True:
@@ -235,9 +240,13 @@ class Server:
                     continue
                 if ask.key not in self.answers:
                     try:
-                        got, ask.doubt, ask.what = judge.settle(self.turn_id, self.who, ask.tool, ask.body, ask.cwd or self.cwd, not weigh)
+                        got, ask.doubt, ask.what, ask.risk = judge.settle(self.turn_id, self.who, ask.tool, ask.body, ask.cwd or self.cwd, not weigh, ask.why)
                         ask.facts = permissions.facts({"tool_name": ask.tool, "tool_input": {"command": common.unwrap(ask.body)}})
-                        self.answers[ask.key] = "yes" if got == "safe" else "expired" if self.closed else self.ask(ask)
+                        if ask.act == ("bash",):
+                            from .. import grants
+                            ask.cwd = ask.cwd or self.cwd
+                            ask.act = grants.act("Bash", {"command": common.unwrap(ask.body)}, ask.cwd, not weigh)
+                        self.answers[ask.key] = "yes" if got == "safe" else "no" if got == "deny" else "expired" if self.closed else self.ask(ask)
                     except Exception:       # любой сбой вопроса означает отказ
                         self.answers[ask.key] = "no"
                 if not self.closed:
@@ -250,15 +259,22 @@ class Server:
 
     # Ход
 
-    def turn(self, thread: str, text: str, strict=False) -> Result:
-        tid, last, final, used, total = None, "", "", 0, None
+    def turn(self, thread: str, text: str, strict=False, images=()) -> Result:
+        tid, last, final, used, total, size, live = None, "", "", 0, None, 0, ("", "")
         me = self.n = self.n + 1
         self.write({"id": me, "method": "turn/start",
-                    "params": {"threadId": thread, "input": [{"type": "text", "text": text}]}})
-        spent, tick = 0.0, time.monotonic()
+                    "params": {"threadId": thread, "input": [{"type": "text", "text": text}, *images]}})
+        spent, tick, looked, steers = 0.0, time.monotonic(), 0.0, {}
         while True:
             m = self.recv() or {}
             now = time.monotonic()
+            if tid and not strict and now - looked > 1:
+                looked = now
+                self.steer(thread, tid, steers)
+            if m.get("id") in steers and "method" not in m:
+                got = steers.pop(m["id"])
+                if "error" in m:            # ход как раз закончился
+                    self.give_back(got)
             if not self.pending:
                 spent += now - tick
             tick = now
@@ -280,19 +296,51 @@ class Server:
                 item = pr.get("item") or {}
                 if strict and not harmless(item):
                     raise ZaykaError("Codex попытался применить инструмент при разборе чужого текста, разбор остановлен.")
+                if method == "item/started" and item.get("type") in DOING:
+                    self.progress(DOING[item["type"]], "", "")
                 if method == "item/completed" and item.get("type") == "agentMessage":
                     last = item.get("text") or last
                     if item.get("phase") == "final_answer":
                         final = item.get("text") or final
+            elif method == "item/agentMessage/delta":
+                live = (pr.get("itemId"), (live[1] if live[0] == pr.get("itemId") else "") + str(pr.get("delta") or ""))
+                self.progress("", "", live[1])
             elif method == "thread/tokenUsage/updated" and pr.get("turnId") == tid:
                 usage = pr.get("tokenUsage") or {}
                 if usage.get("total") != total:
                     total = usage.get("total")
-                    used += (usage.get("last") or {}).get("totalTokens") or 0
+                    size = (usage.get("last") or {}).get("totalTokens") or 0
+                    used += size
             elif method == "turn/completed" and pr["turn"].get("id") == tid:
+                self.give_back([x for got in steers.values() for x in got])
                 if pr["turn"].get("status") != "completed":
                     raise failure(pr["turn"].get("error"))
-                return Result(final or last, thread, used)
+                return Result(final or last, thread, used, size)
+
+    def steer(self, thread, tid, steers):
+        """Поправка владельца идёт прямо в работающий ход."""
+        if not self.turn_id:
+            return
+        con = store.connect()
+        try:
+            if got := store.corrections(con, self.turn_id):
+                text = persona.t(config.load(), "midway_steer", mark=store.owner_mark(con), text="\n\n".join(t for _, t in got))
+                self.n += 1
+                steers[self.n] = got
+                self.write({"id": self.n, "method": "turn/steer",
+                            "params": {"threadId": thread, "expectedTurnId": tid, "input": [{"type": "text", "text": text}]}})
+        finally:
+            con.close()
+
+    @staticmethod
+    def give_back(got):
+        """Ход их не принял: ядро поставит следующей просьбой."""
+        if got:
+            con = store.connect()
+            try:
+                store.return_corrections(con, got)
+            finally:
+                con.close()
 
     def interrupt(self, thread, tid):
         """Попросить закончить самому, чтобы разговор сохранился целым. Недолго: дальше остановка силой."""
@@ -307,6 +355,10 @@ class Server:
                     return
         except ZaykaError:
             pass
+
+
+# Чем занят ход, теми же именами, что у Claude
+DOING = {"commandExecution": "Bash", "fileChange": "Edit", "webSearch": "WebSearch", "mcpToolCall": "mcp"}
 
 
 class RpcError(ZaykaError):
@@ -392,7 +444,7 @@ class Codex:
         opts = {"cwd": str(cwd), "approvalPolicy": "untrusted", "approvalsReviewer": "user"}
         return {**opts, "model": model} if model else opts
 
-    def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="") -> Result:
+    def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="", progress=None) -> Result:
         if self.sandbox != "danger-full-access" or common.source(turn) in ("scout", common.PART):
             # Штатный узкий выход: из песочницы выходит одна команда, а папка с секретами в неё не добавляется.
             system += (f"\n\nКоманды, которые начинаются с {persona.cli_command()}, сразу запускай вне песочницы: "
@@ -404,7 +456,7 @@ class Codex:
         sandbox = "read-only" if common.source(turn) in ("scout", common.PART) else self.sandbox
         opts = {**self.options(workdir, self.cfg.get("model")), "sandbox": sandbox, "developerInstructions": system,
                 "config": {**NO_MEMORY, "features.hooks": False, "notify": []}}
-        with self.server(workdir, turn, limit=common.turn_limit(), ask=ask, cancelled=cancelled) as s:
+        with self.server(workdir, turn, limit=common.turn_limit(), ask=ask, cancelled=cancelled, progress=progress) as s:
             self.login(s)
             if self.cfg.get("effort"):
                 opts["config"]["model_reasoning_effort"] = self.cfg["effort"]
@@ -435,7 +487,9 @@ class Codex:
         except RpcError:
             pass        # старый Codex так не умеет: останутся инструкции из начала разговора
 
-    def think(self, text, *, system, timeout=180) -> Result:
+    def think(self, text, *, system, timeout=180, images=()) -> Result:
+        # Картинка идёт прямо в запросе, а не файлом: читать с диска по-прежнему нечего и незачем.
+        images = [{"type": "image", "url": f"data:{media(i)};base64,{base64.b64encode(i).decode()}"} for i in images]
         with tempfile.TemporaryDirectory(prefix="zayka-think-") as d, self.server(d, isolate=False, limit=timeout) as s:
             self.login(s)
             mine = s.call("config/read", {"cwd": d}).get("config") or {}
@@ -453,7 +507,7 @@ class Codex:
             # Старый Codex мог не понять профиль и взять песочницу из личных настроек, а там бывает полный доступ.
             if (got.get("activePermissionProfile") or {}).get("id") != "zayka":
                 raise ZaykaError("Codex не включил запрет чтения файлов, разбор остановлен. Его нужно обновить.")
-            got = s.turn(got["thread"]["id"], text, strict=True)
+            got = s.turn(got["thread"]["id"], text, strict=True, images=images)
         return Result(got.text, None, got.tokens)
 
     def check(self) -> str:

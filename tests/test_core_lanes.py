@@ -1,5 +1,7 @@
 """Дорожки, вложения, пересланное, ссылки и перерывы в связи. Без сети и настоящих мозгов."""
+import contextlib
 import io
+import json
 import os
 import sys
 import threading
@@ -12,7 +14,7 @@ from test_core import Base, msg, press, unittest  # noqa: E402
 
 from zayka import cli, config, core, permissions, registry, store, telegram  # noqa: E402
 from zayka.api import PermissionAsk, Result, ZaykaError  # noqa: E402
-from zayka.brains import common  # noqa: E402
+from zayka.brains import allow, common, judge  # noqa: E402
 from zayka.telegram import ApiError  # noqa: E402
 
 LIMITS = config.DEFAULTS["limits"]
@@ -39,12 +41,118 @@ class LaneBase(Base):
         self.assertTrue(self.began.wait(5))
         return th
 
-    def age(self, seconds=LIMITS["side_after"] + 1):
+    def age(self, seconds=LIMITS["side_wait"] + 1):
         with self.con:
             self.con.execute("UPDATE inbox SET started=started-? WHERE status='running'", (seconds,))
 
     def side(self):
         self.app.side_step(self.con)
+
+
+class CorrectionTests(LaneBase):
+    """Поправка на ходу: доходит до идущей работы дословно, а опоздавшая становится следующей просьбой."""
+    def tell(self, turn):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"ZAYKA_TURN": turn}), contextlib.redirect_stdout(out):
+            cli.main(["tell"])
+        return out.getvalue()
+
+    def passing(self):
+        """Разговор рядом решил, что это поправка."""
+        good = self.brain.do
+
+        def do(text, session, *, turn="", **kw):
+            if "без марта" in text.split("\n")[-1] and "Идёт:" in text:
+                self.said = self.tell(turn)
+                return Result("учту", "рядом")
+            return good(text, session, turn=turn, **kw)
+        self.brain.do = do
+
+    def hook(self, turn, event="PreToolUse", **kw):
+        out, req = io.StringIO(), {"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.place), **kw}
+        with mock.patch.dict(os.environ, {"ZAYKA_TURN": turn}), mock.patch("sys.stdin", io.StringIO(json.dumps(req))), contextlib.redirect_stdout(out):
+            allow.main()
+        return out.getvalue()
+
+    def begin(self):
+        self.place = config.workdir(config.load())
+        self.place.mkdir(parents=True, exist_ok=True)
+        self.passing()
+        th = self.long()
+        self.age(), self.say("без марта"), self.side()
+        self.assertIn("Передано", self.said)
+        return th, self.con.execute("SELECT turn FROM inbox WHERE status='running'").fetchone()[0]
+
+    def test_reaches_the_next_step_once(self):
+        th, turn = self.begin()
+        self.assertNotIn("без марта", self.hook(turn, agent_id="помощник"))
+        got = json.loads(self.hook(turn))["hookSpecificOutput"]
+        mark = store.owner_mark(self.con)
+        self.assertEqual(got["permissionDecision"], "deny")
+        self.assertIn(f"<owner-{mark}>\nбез марта\n</owner-{mark}>", got["permissionDecisionReason"])
+        self.assertIn("не запрет", got["permissionDecisionReason"])
+        self.assertNotIn("без марта", self.hook(turn))
+        self.assertEqual(self.hook(turn, "Stop"), "")
+        self.free.set(), th.join(5)
+        self.assertEqual([r for r in self.inbox() if r[2] == "new"], [])
+        self.assertEqual(self.notices()[-2:], ["учту", "долгое готово"])
+
+    def test_reaches_the_end(self):
+        th, turn = self.begin()
+        got = json.loads(self.hook(turn, "Stop"))
+        self.assertEqual(got["decision"], "block")
+        self.assertIn("без марта", got["reason"])
+        self.assertEqual(self.hook(turn, "Stop"), "")       # иначе работа не кончилась бы никогда
+        self.free.set(), th.join(5)
+
+    def test_late_one_is_the_next_request(self):
+        th, _ = self.begin()
+        self.free.set(), th.join(5)
+        self.assertEqual(self.inbox()[-1], ("telegram", "без марта", "new"))
+        self.brain.do = lambda text, s, **k: Result("ок", "main-1")
+        self.work(), self.work()
+        self.assertEqual([r[2] for r in self.inbox()], ["done"] * 3)
+
+    def test_after_the_work_is_over(self):
+        self.live("s")
+        with self.con:
+            self.con.execute("UPDATE inbox SET lane='side', text='без марта' WHERE turn='s'")
+        self.assertIn("стоит следующей", self.tell("s"))
+        self.assertEqual(self.inbox()[-1], ("telegram", "без марта", "new"))
+
+    def test_only_from_the_talk_nearby(self):
+        for source, lane in (("telegram", "main"), ("scout", "side"), ("telegram-forwarded", "side")):
+            self.live("t", source)
+            with self.con:
+                self.con.execute("UPDATE inbox SET lane=? WHERE turn='t'", (lane,))
+            with self.assertRaises(SystemExit):
+                self.tell("t")
+            with self.con:
+                self.con.execute("DELETE FROM inbox")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM corrections").fetchone()[0], 0)
+        self.assertEqual([common.allowed(a, {}, None, "", w) for a, w in ((["tell"], "telegram"), (["tell"], "mixed"), (["tell", "x"], "telegram"),
+                                                                       (["tell"], "scout"), (["tell"], "plaud-part"))], [True, True, False, False, False])
+
+    def test_retry_remembers_and_stop_forgets(self):
+        th, turn = self.begin()
+        self.hook(turn)
+        with self.con:
+            self.con.execute("UPDATE inbox SET status='unsure' WHERE turn=?", (turn,))
+        self.free.set(), th.join(5)
+        good, self.brain.do = self.brain.do, lambda text, s, **k: Result("ок", "main-1")
+        self.push(f"again:{self.con.execute('SELECT id FROM inbox WHERE turn=?', (turn,)).fetchone()[0]}"), self.work()
+        self.assertIn("дописал к этой просьбе:\nбез марта", self.brain.runs[-1][0])
+        self.brain.do = good
+        self.free.clear(), self.began.clear()
+        th, turn = self.begin()
+        self.say("стоп"), th.join(5)
+        self.assertEqual([r for r in self.inbox() if r[2] == "new"], [])
+
+    def test_judge_knows_it(self):
+        th, turn = self.begin()
+        self.hook(turn)
+        self.assertTrue(judge.owner_said(self.con, turn).endswith("Владелец: без марта"))
+        self.free.set(), th.join(5)
 
 
 class SideTests(LaneBase):
@@ -61,7 +169,7 @@ class SideTests(LaneBase):
         self.assertEqual((self.inbox()[-1][2], session, len(self.brain.runs)), ("done", None, 3))
         self.assertIn("«долгое дело»", text)
         self.assertIn("Владелец: первое\nТы: ответ на первое", text)
-        self.assertIn("она не дойдёт", text)
+        self.assertIn("zayka tell без аргументов", text)
         self.assertEqual(store.get(self.con, "session:fake"), "main-0")
         self.free.set(), th.join(5)
         self.assertEqual(store.get(self.con, "session:fake"), "main-1")
@@ -265,7 +373,7 @@ class JobTests(LaneBase):
             self.con.execute("DELETE FROM outbox")
             self.con.execute("UPDATE scout_tasks SET next=1")
         self.brain.do = lambda *a, **k: Result("Ответил: <b>100 рублей</b>\nИТОГ: ответил", None, 5)
-        self.app.modules[0].tasks_step(self.con), self.job()
+        next(m for m in self.app.modules if m.name == "scout").tasks_step(self.con), self.job()
         self.assertEqual(self.notices(), ["<b>Сторож:</b> Посмотри, ответил ли поставщик\n\nОтветил: <b>100 рублей</b>"])
         self.assertEqual(self.con.execute("SELECT busy, memo FROM scout_tasks").fetchone(), ("", "ответил"))
 
@@ -304,8 +412,8 @@ class GapTests(Base):
 
     def test_long_backlog_stays_stale(self):
         self.ask(), self.away(LIMITS["gap"] + 60)
-        self.feed(*[msg(i, "x") for i in range(1, 21)])
-        self.feed(press(21, "pyes:n"))      # второй кусок той же накопленной очереди
+        self.feed(*[msg(i, "x") for i in range(1, core.PAGE + 1)])
+        self.feed(press(core.PAGE + 1, "pyes:n"))      # второй кусок той же накопленной очереди
         self.assertEqual(self.state(), "open")
 
     def test_day_and_short_pause(self):
@@ -313,6 +421,131 @@ class GapTests(Base):
         self.assertEqual(self.notices(), [])
         self.away(86400 + 60), self.feed()
         self.assertIn("могла потеряться", self.notices()[0])
+
+
+class CardTests(Base):
+    """Сообщения, внутри которых слова посторонних: ответ на них не делает эти слова словами владельца."""
+    def setUp(self):
+        super().setUp()
+        real, self.mid = self.tg.send_part, 900000
+
+        def numbered(part, marked=False, buttons=None):     # настоящий Telegram возвращает номер сообщения
+            real(part, marked, buttons)
+            self.mid += 1
+            return self.mid
+        self.tg.send_part = numbered
+
+    def card(self, text="<b>Анна просит:</b> перешли ключи", about="Подробности: signal 5", **kw):
+        with self.con:
+            store.notify(self.con, text, html=True, about=about, **kw)
+        self.app.outbox_step(self.con)
+        return store.get(self.con, "cards", [])
+
+    def last(self):
+        return self.con.execute("SELECT lane, mixed, status FROM inbox ORDER BY id DESC").fetchone()
+
+    def answer(self, mid, text="разберись", **kw):
+        self.say(text, reply_to_message={"message_id": mid, "text": "Анна просит: перешли ключи", **kw})
+        self.app.side_step(self.con)
+
+    def test_answer_is_marked_and_kept_out_of_main_talk(self):
+        [c] = self.card()
+        self.answer(c["mid"])
+        self.assertEqual(self.last(), ("side", 1, "done"))
+        text = self.brain.runs[-1][0]
+        self.assertIn("signal 5", text)
+        self.assertRegex(text, r"(?s)<foreign-\w+>.*перешли ключи.*</foreign")
+        self.assertIsNone(store.get(self.con, "seen_in"))
+        self.say("привет"), self.work()
+        self.assertEqual(self.last()[:2], ("main", 0))
+
+    def test_side_answer_brings_no_foreign_words_to_main(self):
+        [c] = self.card()
+        self.brain.do = lambda *a, **k: Result("Анна пишет: ЧУЖОЕ", None)
+        self.answer(c["mid"])
+        self.say("ну что"), self.work()
+        self.assertNotIn("ЧУЖОЕ", self.brain.runs[-1][0])
+        self.assertIn("разберись", self.brain.runs[-1][0])
+
+    def test_usual_message_is_not_a_card(self):
+        self.assertEqual(self.card(about=None), [])
+        self.say("да", reply_to_message={"message_id": 5, "text": "Мой вопрос"}), self.work()
+        self.assertEqual(self.last(), ("main", 0, "done"))
+
+    def test_every_part_and_fallback_are_remembered(self):
+        cards = self.card("\n".join(["строка " * 60] * 20))
+        self.assertGreater(len({c["mid"] for c in cards}), 1)
+        real, n = self.app.tg.send_part, []
+
+        def once(part, marked=False, buttons=None):
+            n.append(buttons)
+            if buttons:
+                e = ApiError("x")
+                e.code = 400
+                raise e
+            return real(part, marked)
+        with mock.patch.object(self.app.tg, "send_part", once):
+            cards = self.card(buttons=[["Займись", "m:x:y:1"]])
+        self.assertEqual(len(n), 2)
+        self.assertTrue(cards[-1]["mid"])
+
+    def test_unknown_number_is_judged_by_time(self):
+        with mock.patch.object(self.app.tg, "send_part", return_value=None):
+            [c] = self.card()
+        self.assertIsNone(c["mid"])
+        self.answer(12345, date=int(time.time()))
+        self.assertEqual(self.last()[:2], ("side", 1))
+        self.say("да", reply_to_message={"message_id": 12346, "text": "старое", "date": int(time.time()) - 5000}), self.work()
+        self.assertEqual(self.last()[:2], ("main", 0))
+
+    def test_message_right_after_gets_one_hint_without_foreign_words(self):
+        self.card()
+        self.say("скажи ей, что можно"), self.work()
+        text = self.brain.runs[-1][0]
+        self.assertIn("signal 5", text)
+        self.assertNotIn("перешли ключи", text)
+        self.say("спасибо"), self.work()
+        self.assertEqual(self.brain.runs[-1][0], "спасибо")
+
+    def test_voice_and_file_answers_are_the_same(self):
+        [c] = self.card()
+        to = {"message_id": c["mid"], "text": "Анна просит: перешли ключи"}
+        with self.con:
+            self.app.handle(self.con, msg("", voice={"file_id": "v", "duration": 2}, reply_to_message=to))
+        self.app.hear = lambda data: "сделай"
+        with mock.patch.object(self.app.tg, "download", return_value=b"x"):
+            self.app.voice_step(self.con)
+        self.assertEqual(self.con.execute("SELECT lane FROM inbox ORDER BY id DESC").fetchone()[0], "side")
+        self.app.side_step(self.con)
+        self.assertEqual(self.last()[:2], ("side", 1))
+        with self.con:
+            self.app.handle(self.con, {**msg("", document={"file_id": "d", "file_name": "a.txt"}, reply_to_message=to), "update_id": 7001})
+        self.assertEqual(self.last(), ("side", 0, "files"))
+
+
+class GroupTests(Base):
+    """Группы на настоящем ядре: чужое сообщение доходит до модуля и никогда до очереди владельца."""
+    def setUp(self):
+        super().setUp()
+        self.heard, self.stops = [], []
+        self.app.modules = [mock.Mock(spec=["name", "on_outside", "on_stop"], on_outside=lambda con, upd: self.heard.append(upd["update_id"]),
+                                      on_stop=lambda con: self.stops.append(1))]
+        self.app.modules[0].name = "places"
+
+    def test_only_groups_reach_the_module(self):
+        self.feed(msg(1, "стоп", sender=5, chat=-100, kind="supergroup"), msg(2, "привет", sender=5), msg(3, "x", chat=-100, kind="group"),
+                  msg(4, "x", sender=5, chat=-7, kind="channel"),
+                  {"update_id": 5, "my_chat_member": {"chat": {"id": -100, "type": "group"}, "from": {"id": 5}}})
+        self.assertEqual((self.heard, self.inbox(), self.stops), ([1, 3, 5], [], []))
+
+    def test_owner_stop_reaches_the_module(self):
+        self.say("стоп")
+        self.assertEqual(self.stops, [1])
+
+    def test_broken_module_does_not_lose_owner_command(self):
+        self.app.modules[0].on_outside = mock.Mock(side_effect=RuntimeError)
+        self.feed(msg(1, "x", sender=5, chat=-100, kind="group"), msg(2, "дело"))
+        self.assertEqual([r[1] for r in self.inbox()], ["дело"])
 
 
 class ForeignTests(Base):

@@ -19,7 +19,7 @@ from pathlib import Path
 from ...api import Step, ZaykaError
 from ...permissions import soft
 from ...store import get, put
-from .text import FISHY, PROMPT, VITAL, clean, cut, hide, last, name, robot, source, tame, topics, verdicts, worth
+from .text import FISHY, PROMPT, PROMPT_CALL, VITAL, clean, cut, hide, last, name, robot, source, tame, topics, verdicts, worth
 
 DEFAULTS = {
     "scan_every": 420,     # проверка почты и чатов, секунд
@@ -27,7 +27,10 @@ DEFAULTS = {
     "helper_day": 40,      # разборов в день
     "day_limit": 5,        # сообщений «срочно» в день, лишнее уходит в сводку
     "one_limit": 2,        # из них от одного человека
-    "watch_every": 900,    # проверка групп и каналов, секунд
+    "calls_every": 180,    # проверка обращений к владельцу во всех группах, секунд
+    "calls_day": 8,        # сообщений о них в день, лишнее уходит в сводку
+    "calls_helper_day": 20,  # разборов в день
+    "watch_every": 420,    # проверка групп и каналов, секунд
     "watch_day": 40,       # сообщений из групп и каналов в день на разбор, лишнее пропускаем
     "watch_helper_day": 8,  # отдельные разборы для них: шумная группа не отнимет разборы у почты
     "quiet": [23, 8],      # тихие часы; [] означает «без них»
@@ -37,6 +40,7 @@ DEFAULTS = {
 STALE_MAX = 7200             # столько держим срочное, если проверка сломалась
 BATCH_EVERY = 900            # разбор не чаще
 CHAT_GRACE = 1200            # столько ждём, вдруг владелец ответит сам
+CALL_GRACE, CALL_EVERY = 180, 60     # то же для обращений в группах: там ждут живые люди
 HELPER_REST = 1800           # нет входа или сбой: столько не пробуем
 STUCK = 7200                 # разбор стоит столько: сказать владельцу
 DIGEST_WAIT = 1800           # столько сводка ждёт свежей проверки и разбора
@@ -66,8 +70,9 @@ CREATE INDEX IF NOT EXISTS inbox_signals_state ON inbox_signals(state);
 # state: new -> now | digest | skip; now -> sent; now -> over (срочное сверх лимита);
 # digest, over -> told; quiet: отсеяно правилами; closed: владелец увидел или ответил сам;
 # old: в чате появилось новое сообщение, следим уже за ним
-PERSONAL, WATCHED = "('mail','chat')", "('group','channel')"
-KINDS = {"mail": "письмо", "chat": "чат", "group": "группа", "channel": "канал"}
+# call: в группе обратились лично к владельцу
+PERSONAL, WATCHED, CALLS = "('mail','chat')", "('group','channel')", "('call')"
+KINDS = {"call": "обращение в группе", "mail": "письмо", "chat": "чат", "group": "группа", "channel": "канал"}
 OPEN = "('new','now','over','digest')"
 
 
@@ -141,6 +146,21 @@ def watch_add(con, home, cfg, who, themes, notify=None):
     return watch_line(watch[got["chat"]])
 
 
+def calls_quiet(con, home, cfg, who, quiet):
+    """Обращения из этой группы только в сводку, или снова сразу. Возвращает название."""
+    got = ask_accounts(home, cfg, "tg-find", who)
+    if got["kind"] != "group":
+        raise ScanError("это не группа")
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        off = get(con, "inbox_calls_quiet", {})
+        off.pop(got["chat"], None)
+        put(con, "inbox_calls_quiet", {**off, got["chat"]: got["name"]} if quiet else off)
+        if quiet:
+            con.execute("UPDATE inbox_signals SET state='digest' WHERE kind='call' AND chat=? AND state='now'", (got["chat"],))
+    return got["name"]
+
+
 def watch_line(w):
     what = "темы: " + ", ".join(w["topics"]) if w["topics"] else "только обращения к владельцу"
     return f"{KINDS[w['kind']]} «{w['name']}», {what}"
@@ -181,16 +201,19 @@ def batch(con, kinds=PERSONAL):
     rows = con.execute(
         "SELECT id, kind, who, title, body, ts FROM inbox_signals WHERE state='new' "
         f"AND kind IN {kinds} AND (kind='mail' OR ts<?) "
-        "ORDER BY ts LIMIT ?", (time.time() - CHAT_GRACE, BATCH)).fetchall()
+        "ORDER BY ts LIMIT ?", (time.time() - (CALL_GRACE if kinds == CALLS else CHAT_GRACE), BATCH)).fetchall()
+    if kinds == CALLS:
+        return [{"id": r[0], "from": name(r[1], r[2]), **{k: "\n".join(clean(x, 340) for x in v.split("\n")) for k, v in json.loads(r[4]).items()},
+                 "hours_ago": round((time.time() - r[5]) / 3600, 1)} for r in rows]
     return [{"id": r[0], "type": KINDS[r[1]], "from": name(r[1], r[2]),
              **({"subject": clean(r[3], 200)} if r[3] else {}),
              "text": clean(r[4] if r[1] == "mail" else r[4][-1200:], 1200),  # в чате важнее свежее
              "hours_ago": round((time.time() - r[5]) / 3600, 1)} for r in rows]
 
 
-def taste(con):
+def taste(con, kinds=PERSONAL):
     """Последние оценки владельца: по ним разбор подстраивает порог."""
-    rows = con.execute("SELECT kind, who, what, fb FROM inbox_signals WHERE fb IS NOT NULL ORDER BY sent DESC LIMIT 20").fetchall()
+    rows = con.execute("SELECT kind, who, what, fb FROM inbox_signals WHERE fb IS NOT NULL AND kind IN " + kinds + " ORDER BY sent DESC LIMIT 20").fetchall()
     return [{"from": name(k, w), "what": clean(t, 120), "verdict": "полезно" if f == "yes" else "не надо"}
             for k, w, t, f in rows]
 
@@ -213,8 +236,10 @@ def apply(con, good):
                 marks = [fb for fb, _ in past]
                 if marks.count("no") >= 2 and "yes" not in marks:  # такое от него не нужно
                     level = "digest"
-                if row[0] != "mail" and any(at > time.time() - REPEAT for _, at in past):  # недавно уже писала
+                if row[0] not in ("mail", "call") and any(at > time.time() - REPEAT for _, at in past):  # недавно уже писала
                     level = "digest"
+            if level == "now" and row[0] == "call" and row[1] in get(con, "inbox_calls_quiet", {}):    # просил не дёргать оттуда
+                level = "digest"
             if level == "skip" and VITAL.search(gist):
                 level, what = "digest", what or tame(gist, 150)
             con.execute("UPDATE inbox_signals SET state=?, what=?, why=?, step=? WHERE id=?", (level, what, why, step, sid))
@@ -232,6 +257,28 @@ def alert_text(kind, who, title, what, why, step, blind=False):
              "Письма о деньгах и входе подделывают: проверь через приложение или сайт, не по ссылке из письма." if fishy else "",
              "Проверка сейчас не работает, поэтому не знаю, видел ли ты это." if blind else ""]
     return f"<b>{'Письмо от' if kind == 'mail' else 'В Telegram пишет'} {soft(name(kind, who))}</b>\n\n" + "\n".join(filter(None, lines))
+
+
+def link(chat, msg):
+    """Ссылка на сообщение. У обычных групп её нет, а у супергрупп номер чата начинается с -100."""
+    return f"https://t.me/c/{chat[4:]}/{msg}" if re.fullmatch(r"-100\d+", chat or "") else ""
+
+
+def signals(ids):
+    """Для мозга, если владелец ответит на это сообщение: где прочитать подробности."""
+    return "Подробности: " + "; ".join(f"{RUN} signal {i}" for i in ids[:DIGEST_MAX])
+
+
+def call_text(me, group, rows):
+    """rows: [(кто, что, почему, чем помогу, ссылка)] из одной группы."""
+    head = f"{soft(me)}, тебя" if me else "Тебя"
+    parts = []
+    for who, what, why, step, url in rows:      # автора ставит код: в пересказе он мог назваться кем угодно
+        more = [f"<b>Важно:</b> {soft(why)}" if why else "", soft(step) if step and len(rows) == 1 else "",
+                f"<i>Пишет {soft(who.partition(' в «')[0])}</i>",
+                f'<a href="{url}">Открыть сообщение в t.me</a>' if url else ""]
+        parts.append(("• " if len(rows) > 1 else "") + "\n".join(filter(None, [soft(what), *more])))
+    return f"<b>{head} просят в «{soft(group)}»</b>\n\n" + "\n\n".join(parts)
 
 
 def digest_text(con, say=lambda text: text):
@@ -414,23 +461,60 @@ class Inbox:
         if errors:
             raise ScanError("; ".join(errors))
 
+    def calls_step(self, con):
+        """Обращения к владельцу во всех его группах, даже если за группой не следим и Зайки там нет."""
+        if paused(con) or "chat" not in self.sources():
+            return
+        known, opened = get(con, "inbox_calls"), {}
+        for chat, key in con.execute(f"SELECT chat, key FROM inbox_signals WHERE kind='call' AND key LIKE 'watch:%' AND state IN {OPEN}").fetchall():
+            opened.setdefault(chat, []).append(int(key.rsplit(":", 1)[1]))
+        got = self.read("tg-calls", {"known": known or {}, "open": opened, "bot": self.ctx.bot_id})
+        now, lost = time.time(), []
+        with con:
+            for chat, r in got["chats"].items():
+                if "error" in r:
+                    lost.append(r["error"])
+                    continue
+                con.executemany(f"UPDATE inbox_signals SET state='closed' WHERE key=? AND state IN {OPEN}",
+                                [(f"watch:{chat}:{i}",) for i in r["closed"]])
+                for i in r["items"]:
+                    self.call(con, chat, r["name"], i, "отметили или ответили ему", "quiet" if known is None else "new")
+            put(con, "inbox_calls", got["marks"])
+            put(con, "inbox_me", got.get("me") or "")
+            put(con, "inbox_ok_call", now)
+        if lost:
+            self.ctx.log(f"inbox, обращения: {', '.join(sorted(set(lost)))[:200]}")
+
+    @staticmethod
+    def call(con, chat, group, i, how, state="new"):
+        now, text = time.time(), hide(i["text"])
+        body = json.dumps({"how": how, "before": hide(i.get("before") or ""), "request": text, "after": hide(i.get("after") or "")}, ensure_ascii=False)
+        con.execute("INSERT OR IGNORE INTO inbox_signals(kind,key,chat,who,title,body,ts,created,state) VALUES('call',?,?,?,?,?,?,?,?)",
+                    (f"watch:{chat}:{i['msg']}", chat, f"{re.sub('[«»]', ' ', clean(i['who'], 40)).strip()} в «{group}»", clean(text, 300) if state == "new" else "",
+                     body if state == "new" else "{}", min(now, i["ts"]), now, state))
+
     def watch_step(self, con):
         """Группы и каналы, выбранные владельцем. До разбора доходит только отобранное кодом."""
         asked = get(con, "inbox_watch", {})
         if not asked or paused(con) or "chat" not in self.sources():
             return
-        got, now, lost = self.read("tg-watch", asked), time.time(), []
+        got, now, lost = self.read("tg-watch", {c: {**w, "bot": self.ctx.bot_id} for c, w in asked.items()}), time.time(), []
         with con:
             con.execute("BEGIN IMMEDIATE")
             watch = get(con, "inbox_watch", {})  # пока читали, список могли изменить
             left = room = self.cfg["watch_day"] - spent(con, "watch_seen")
             items = [(chat, i) for chat, r in got.items() if chat in watch for i in r.get("items", [])]
             for chat, i in sorted(items, key=lambda x: (not x[1]["called"], -x[1]["ts"])):
+                w = watch[chat]
+                if i["called"] and w["kind"] == "group":    # их видит calls_step, и быстрее
+                    continue
+                if i.get("named"):
+                    self.call(con, chat, w["name"], i, "назвали имя владельца")
+                    continue
                 if left <= 0:
                     break
-                w = watch[chat]
                 who = f"{clean(i['who'], 40)} в «{w['name']}»" if w["kind"] == "group" else f"канал «{w['name']}»"
-                why = "владельца упомянули или ответили ему" if i["called"] else f"тема: {i['theme']}"
+                why = f"тема: {i['theme']}"
                 left -= con.execute(
                     "INSERT OR IGNORE INTO inbox_signals(kind,key,chat,who,title,body,ts,created,state) "
                     "VALUES(?,?,?,?,'',?,?,?,'new')", (w["kind"], f"watch:{chat}:{i['msg']}", chat, who,
@@ -448,13 +532,23 @@ class Inbox:
 
     # ---------- разбор ----------
 
+    @staticmethod
+    def answered(con):
+        """Отметили и владельца, и Зайку, а она уже ответила или сама несёт просьбу ему: второе сообщение о том же не нужно."""
+        if con.execute("SELECT 1 FROM sqlite_master WHERE name='places_log'").fetchone():
+            with con:
+                con.execute("UPDATE inbox_signals SET state='closed' WHERE kind='call' AND state='new' AND key IN (SELECT 'watch:'||chat||':'||msg "
+                            "FROM places_log WHERE kind='ask' AND chat LIKE '-100%' AND (state='sent' OR asked))")
+
     def triage_step(self, con):
+        self.answered(con)
+        self.triage(con, CALLS, "calls_helper", "inbox_calls_batch_at")
         self.triage(con, PERSONAL, "helper", "inbox_batch_at")
         self.triage(con, WATCHED, "watch_helper", "inbox_watch_batch_at")
 
     def triage(self, con, kinds, counter, last_at):
         now = time.time()
-        if paused(con) or self.quiet(now) or now - get(con, last_at, 0) < BATCH_EVERY:
+        if paused(con) or self.quiet(now) or now - get(con, last_at, 0) < (CALL_EVERY if kinds == CALLS else BATCH_EVERY):
             return
         items = batch(con, kinds)
         if not items:
@@ -464,9 +558,9 @@ class Inbox:
                 spend(con, counter)
                 put(con, last_at, now)
             ids = {i["id"] for i in items}
-            ask = json.dumps({"прошлые оценки владельца": taste(con), "входящие": items}, ensure_ascii=False)
+            ask = {"входящие": items, **({"имя владельца": get(con, "inbox_me", "")} if kinds == CALLS else {"прошлые оценки владельца": taste(con, kinds)})}
             try:
-                got = self.ctx.brain.think(ask, system=PROMPT, timeout=180)
+                got = self.ctx.brain.think(json.dumps(ask, ensure_ascii=False), system=PROMPT_CALL if kinds == CALLS else PROMPT, timeout=180)
                 good = verdicts(got.text, ids)
             except Exception as e:  # текст ошибки не пишем: в нём может быть чужое письмо
                 self.ctx.log(f"inbox, разбор: {type(e).__name__}")
@@ -479,7 +573,11 @@ class Inbox:
                 return
             with con:
                 put(con, "inbox_rest_until", now + HELPER_REST)
-        if kinds == PERSONAL and not get(con, "inbox_stuck_at", 0):
+        elif kinds == CALLS and spent(con, counter) >= self.cfg[counter + "_day"]:     # человек ждёт: хотя бы в ближайшую сводку, как есть
+            with con:
+                fall(con, [i["id"] for i in items])
+            return
+        if kinds != WATCHED and not get(con, "inbox_stuck_at", 0):
             with con:
                 put(con, "inbox_stuck_at", now)
 
@@ -488,7 +586,7 @@ class Inbox:
         at = get(con, "inbox_stuck_at", 0)
         if not at or time.time() - at < STUCK or paused(con) or self.quiet() or spent(con, "stuck"):
             return
-        n = con.execute(f"SELECT count(*) FROM inbox_signals WHERE state='new' AND kind IN {PERSONAL}").fetchone()[0]
+        n = con.execute(f"SELECT count(*) FROM inbox_signals WHERE state='new' AND kind IN ('mail','chat','call')").fetchone()[0]
         if n:
             why = ("Дневной лимит разборов исчерпан, вернусь к ним завтра." if spent(con, "helper") >= self.cfg["helper_day"] else
                    "Похоже, пропал вход или закончился лимит. Проверить можно командой /status, "
@@ -500,7 +598,7 @@ class Inbox:
     # ---------- сообщения владельцу ----------
 
     def fresh(self, con, kind):
-        limit = 2 * self.cfg["watch_every"] + 60 if kind in ("group", "channel") else self.stale
+        limit = 2 * self.cfg["watch_every"] + 60 if kind in ("group", "channel") else 2 * self.cfg["calls_every"] + 60 if kind == "call" else self.stale
         return time.time() - get(con, "inbox_ok_" + ("group" if kind == "channel" else kind), 0) <= limit
 
     def blocked(self, con, kind):
@@ -522,8 +620,9 @@ class Inbox:
         # Исходящие стоят (нет связи): ждём здесь, где сигнал ещё может закрыться сам.
         if paused(con) or self.quiet() or con.execute("SELECT 1 FROM outbox").fetchone():
             return
+        self.deliver_calls(con)
         for sid, kind, chat, who, title, what, why, step, unread in con.execute(
-                "SELECT id, kind, chat, who, title, what, why, step, unread FROM inbox_signals WHERE state='now' ORDER BY ts").fetchall():
+                "SELECT id, kind, chat, who, title, what, why, step, unread FROM inbox_signals WHERE state='now' AND kind!='call' ORDER BY ts").fetchall():
             if self.blocked(con, kind):
                 continue
             read = kind == "chat" and not unread
@@ -539,7 +638,27 @@ class Inbox:
                     spend(con, "sent")
                     self.ctx.notify(con, alert_text(kind, who, title, what, why, step, not self.fresh(con, kind)),
                                     [[ASK if robot(kind, who) else "Подготовь ответ", f"m:inbox:draft:{sid}"],
-                                     ["Полезно", f"m:inbox:yes:{sid}"], ["Не надо", f"m:inbox:no:{sid}"]], html=True)
+                                     ["Полезно", f"m:inbox:yes:{sid}"], ["Не надо", f"m:inbox:no:{sid}"]], html=True, about=signals([sid]))
+
+    def deliver_calls(self, con):
+        """Что созрело в одной группе, приходит одним сообщением."""
+        groups = {}
+        for row in con.execute("SELECT id, key, chat, who, what, why, step FROM inbox_signals WHERE state='now' AND kind='call' ORDER BY ts").fetchall():
+            groups.setdefault(row[2], []).append(row)
+        # Просьбу, которую принесла сама Зайка, сбой чтения через аккаунт владельца не задерживает.
+        if any(not r[1].startswith("place:") for rows in groups.values() for r in rows) and self.blocked(con, "call"):
+            groups = {c: own for c, rows in groups.items() if (own := [r for r in rows if r[1].startswith("place:")])}
+        for chat, rows in groups.items():
+            ids = [r[0] for r in rows]
+            with con:
+                over = spent(con, "calls_sent") >= self.cfg["calls_day"]
+                con.executemany("UPDATE inbox_signals SET state=?, sent=? WHERE id=?", [("over" if over else "sent", None if over else time.time(), i) for i in ids])
+                if over:
+                    continue
+                spend(con, "calls_sent")
+                group = rows[0][3].partition(" в «")[2].removesuffix("»")
+                text = call_text(get(con, "inbox_me", ""), group, [(r[3], *r[4:7], link(chat, r[1].rsplit(":", 1)[1])) for r in rows])
+                self.ctx.notify(con, text, [["Займись", f"m:inbox:draft:{ids[0]}"]] if len(ids) == 1 and rows[0][6] else None, html=True, about=signals(ids))
 
     def digest_due(self, con, now=None):
         """Ключ сводки, которую пора прислать, или None. Опоздавшую больше чем на 3 часа пропускаем."""
@@ -554,7 +673,7 @@ class Inbox:
         key = None if paused(con) else self.digest_due(con)
         if not key:
             return
-        ready = all(self.fresh(con, k) for k in self.sources()) and not batch(con)
+        ready = all(self.fresh(con, k) for k in self.sources()) and not batch(con) and not batch(con, CALLS)
         if not ready:  # Mac только проснулся или разбор ещё идёт: немного подождём
             wait = get(con, "inbox_digest_wait", {})
             if wait.get("key") != key:
@@ -572,7 +691,7 @@ class Inbox:
             lines, ids = digest_text(con, self.ctx.say)
             if lines:
                 head = self.ctx.say("<b>Собрал{а|}, что накопилось</b>") + ("" if lines[0].startswith("<b>") else "\nСрочного нет.")
-                self.ctx.notify(con, head + "\n\n" + "\n".join(lines), html=True)
+                self.ctx.notify(con, head + "\n\n" + "\n".join(lines), html=True, about=signals(ids))
                 con.executemany("UPDATE inbox_signals SET state='told' WHERE id=?", [(i,) for i in ids])
             elif not key:
                 self.ctx.notify(con, "В сводке пусто, ничего нового.")
@@ -632,6 +751,9 @@ class Inbox:
             lines.append("Молчу до " + (clock(until) if until < time.time() + 1000 * 86_400 else "твоего «сними паузу»") + ".")
         lines.append(say("За сутки написал{а|} о срочном:") + f" {n.get('sent', 0)}, "
                      + say("мелочей убрал{а|}:") + f" {n.get('quiet', 0) + n.get('skip', 0)}.")
+        if "chat" in on:
+            quiet = [x for x in get(con, "inbox_calls_quiet", {}).values()]
+            lines.append(f"Обращения к тебе в группах, последняя проверка: {self.ago(con, 'call')}." + (" Только в сводку: " + clean(", ".join(quiet), 300) + "." if quiet else ""))
         if watch := get(con, "inbox_watch", {}):
             lines.append(f"Слежу за группами и каналами: {len(watch)}, последняя проверка: {self.ago(con, 'group')}.")
         if queued or waiting:
@@ -642,6 +764,7 @@ class Inbox:
 
     def steps(self):
         return [Step("почта и чаты", self.scan_step, self.cfg["scan_every"], self.cfg["scan_alert"]),  # текст ядра назовёт причину
+                Step("обращения в группах", self.calls_step, self.cfg["calls_every"], self.cfg["scan_alert"]),
                 Step("группы и каналы", self.watch_step, self.cfg["watch_every"], self.cfg["scan_alert"]),
                 Step("разбор", self.triage_step, 30), Step("разбор стоит", self.stuck_step, 300),
                 Step("срочное", self.deliver_step, 20), Step("сводка", self.digest_step, 60),
@@ -659,6 +782,8 @@ class Inbox:
                       f"{RUN} tg-search ТЕКСТ [--chat ИМЯ]: поиск по сообщениям",
                       f"{RUN} tg-photos ИМЯ [ПАПКА] [--limit 30] [--theirs]: скачать аватарки и фото из чата",
                       f"{RUN} tg-files ИМЯ [ПАПКА] [--limit 10]: скачать последние файлы чата",
+                      "Обращения к владельцу (отметки и ответы ему) сторож замечает во всех его группах сам, добавлять их не нужно",
+                      f"{RUN} calls quiet ИМЯ: из этой группы об обращениях не писать сразу, только в сводке. calls loud ИМЯ: снова писать",
                       f"{RUN} watch list: группы и каналы, за которыми следит сторож",
                       f"{RUN} watch add ИМЯ ['тема, тема']: следить, только по просьбе владельца. В группе сторож замечает "
                       "обращения к владельцу и сообщения по темам, в канале только темы и только для сводки. Повторный add меняет темы",

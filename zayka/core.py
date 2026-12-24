@@ -13,10 +13,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, extend, news, permissions, persona, registry, safe, settings, store, voice
-from .api import Context, NotLoggedIn, Step, ZaykaError
-from .telegram import ApiError, Telegram, honest_links, inert, keyboard, log, plain, split
+from . import config, extend, grants, news, permissions, persona, registry, routines, safe, settings, store, voice
+from .api import Context, Done, NotLoggedIn, Step, ZaykaError
+from .telegram import ApiError, Groups, Telegram, closed, honest_links, inert, keyboard, log, plain, split
 
+PAGE = 100           # сообщений за один запрос: шумная группа не должна задерживать команды владельца
 MAX_AGE = 6 * 3600   # команду старше этого не выполняем
 TYPING_MAX = 1800    # сколько показывать «печатает…»
 FILES = """CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, path TEXT, photo INTEGER);
@@ -29,6 +30,8 @@ PAIRS, PAIR_TEXT, PAIR_ANSWER = 6, 500, 1200    # сколько прошлых 
 ALBUM = 2                                       # столько ждём остальные картинки альбома
 MAX_IN = 20_000_000                             # больше Telegram ботам не отдаёт
 NO_VOICE = re.compile(r"(?i)voice_messages_forbidden|receiving of voice")     # запрет в настройках самого владельца
+TIDY_REST = 1800                                # не вышло сжать разговор: столько не пробуем
+REDRAW = 20                                     # черновик живёт полминуты, поэтому повторяем
 DAY = 86400                                     # столько Telegram хранит недоставленное
 
 
@@ -73,7 +76,7 @@ def take_foreign(con, iid, text, reply=None):
     mine, hint = [i for i in items if i["used"] == iid], None
     if reply and reply["foreign"]:
         mine = [i for i in items if i.get("mid") == reply["mid"]] or [
-            {"id": 0, "mid": reply["mid"], "text": reply["text"], "answer": "", "at": now, "used": iid, "told": True}]
+            {"id": 0, "mid": reply["mid"], "text": reply["text"], "answer": reply.get("note", ""), "at": now, "used": iid, "told": True}]
     elif not mine and persona.ABOUT.search(text):
         mine = fresh
     elif not mine and (new := [i for i in fresh if not i.get("told")]):
@@ -110,11 +113,12 @@ def foreign_text(cfg, items):
         persona.t(cfg, "foreign_item", n=n, text=still(i["text"]), answer=still(i["answer"]) or "—") for n, i in enumerate(items, 1)))
 
 
-def pairs(con, cfg, where):
-    """Последние реплики текущего разговора, от старых к новым."""
-    rows = con.execute(f"SELECT text,result FROM inbox WHERE status='done' AND result IS NOT NULL AND id>? AND {where} "
+def pairs(con, cfg, where, hide=False):
+    """Последние реплики текущего разговора, от старых к новым. hide: ответы, внутри которых могут быть чужие слова, не показывать."""
+    what = "CASE WHEN lane='side' AND (mixed OR seen) THEN NULL ELSE result END" if hide else "result"
+    rows = con.execute(f"SELECT text,{what} FROM inbox WHERE status='done' AND result IS NOT NULL AND id>? AND {where} "
                        "ORDER BY id DESC LIMIT ?", (store.get(con, "epoch_id", 0), PAIRS)).fetchall()
-    return "\n\n".join(persona.t(cfg, "talk_pair", text=still(cut(t, PAIR_TEXT)), result=still(cut(plain(r), PAIR_ANSWER)))
+    return "\n\n".join(persona.t(cfg, "talk_pair", text=still(cut(t, PAIR_TEXT)), result=still(cut(plain(r), PAIR_ANSWER)) if r is not None else persona.t(cfg, "told_hidden"))
                        for t, r in reversed(rows))
 
 
@@ -149,8 +153,9 @@ def queue_file(con, path, photo=0, instead=""):
         store.put(con, f"instead:{fid}", instead)
 
 
-def context(name, cfg, brain):
-    return Context(home=config.home(), config=cfg["modules"].get(name, {}), brain=brain, enqueue=store.enqueue,
+def context(name, cfg, brain, groups=None):
+    bot = config.secrets().get("TELEGRAM_BOT_TOKEN", "").partition(":")[0]
+    return Context(bot_id=int(bot) if bot.isdigit() else 0, groups=groups, home=config.home(), config=cfg["modules"].get(name, {}), brain=brain, enqueue=store.enqueue,
                    notify=store.notify, log=lambda msg: log(f"{name}: {msg}"),
                    say=lambda text: persona.say(cfg, text), workdir=config.workdir(cfg), send_file=queue_file,
                    send_voice=lambda con, path, instead="": queue_file(con, path, 2, instead),
@@ -170,6 +175,7 @@ class App:
         self.stopped, self.closing, self.anew = set(), threading.Event(), False
         self.limits = cfg["limits"]
         self.active = set()     # ходы, которые сейчас ведёт этот процесс
+        self.live, self.drawn, self.drawing = {}, None, threading.Lock()    # ход -> чем занят; что сейчас в черновике и когда нарисовано
 
     def t(self, key, **kw):
         return persona.t(self.cfg, key, **kw)
@@ -177,8 +183,8 @@ class App:
     # ---------- приём ----------
 
     def telegram_step(self, con):
-        updates = self.tg.call("getUpdates", wait=40, timeout=25, offset=store.get(con, "offset", 0), limit=20,
-                               allowed_updates=["message", "callback_query"])
+        updates = self.tg.call("getUpdates", wait=40, timeout=25, offset=store.get(con, "offset", 0), limit=PAGE,
+                               allowed_updates=["message", "callback_query", "my_chat_member"])
         old = self.gap(con, len(updates))
         for upd in updates:
             self.tg.note(upd)
@@ -210,7 +216,7 @@ class App:
                 store.notify(con, self.t("gap_long" if away > DAY else "gap", min=round(away / 60)))
             old = store.get(con, "backlog", False)
             store.put(con, "polled", now)
-            if old and n < 20:      # очередь дочитана, дальше пойдёт свежее
+            if old and n < PAGE:      # очередь дочитана, дальше пойдёт свежее
                 store.put(con, "backlog", False)
         return old
 
@@ -234,7 +240,7 @@ class App:
         elif name == "decided":  # вместо кнопок остаётся итог
             for mid in self.tg.copies(args[0]):  # после обрыва связи копий вопроса бывает две
                 self.tg.quiet("editMessageReplyMarkup", chat_id=self.tg.owner, message_id=mid,
-                              reply_markup={"inline_keyboard": [[{"text": args[1], "callback_data": "done"}]]})
+                              reply_markup=keyboard([[args[1], "done"], *args[2:]]))
 
     def is_owner(self, upd):
         """Только владелец и только в личном чате."""
@@ -247,6 +253,9 @@ class App:
     def handle(self, con, upd, old=False):
         """Меняет базу внутри транзакции вызывающего. Возвращает действия для act()."""
         if not self.is_owner(upd):
+            msg = upd.get("message") or upd.get("my_chat_member") or {}
+            if (msg.get("chat") or {}).get("type") in ("group", "supergroup"):
+                registry.told(self.modules, "on_outside", con, upd)
             return []
         if upd.get("callback_query"):
             cb = upd["callback_query"]
@@ -254,7 +263,7 @@ class App:
         msg = upd["message"]
         ext, mid = f"tg:{upd['update_id']}", msg.get("message_id")
         sent = min(time.time(), msg.get("date") or time.time())  # возраст считаем от отправки, а не от получения
-        source, reply = "telegram-forwarded" if self.foreign(msg) else "telegram", self.reply(msg)
+        source, reply = "telegram-forwarded" if self.foreign(msg) else "telegram", self.reply(con, msg)
         sound = msg.get("voice") or msg.get("video_note") or msg.get("audio")
         if sound:
             if not self.cfg["voice"]["enabled"]:
@@ -278,12 +287,13 @@ class App:
         """Писал не владелец: переслано или вставлено чужим ботом."""
         return any(msg.get(k) for k in ("forward_origin", "forward_date", "via_bot"))
 
-    def reply(self, msg):
+    def reply(self, con, msg):
         """На что отвечает владелец."""
         to = msg.get("reply_to_message") or {}
         text = (msg.get("quote") or {}).get("text") or to.get("text") or to.get("caption") or ""
-        return {"mid": to.get("message_id"), "text": cut(text, FOREIGN_TEXT), "foreign": self.foreign(to)} if to and (
-            text or self.foreign(to)) else None
+        note = store.card_of(con, to.get("message_id"), to.get("date")) if to else None
+        return {"mid": to.get("message_id"), "text": cut(text, FOREIGN_TEXT), "foreign": self.foreign(to) or note is not None,
+                **({"note": note} if note is not None else {})} if to and (text or self.foreign(to)) else None
 
     def attach(self, con, msg, got, source, ext, mid, sent, reply):
         """Файл скачает attach_step. Строка inbox занимает место в очереди сразу, чтобы порядок команд не изменился."""
@@ -299,8 +309,8 @@ class App:
             iid = store.enqueue(con, source, ext, text, mid) or album and store.enqueue(con, source, f"{ext}:{mid}", text, mid)
             if not iid:
                 return []
-            con.execute("UPDATE inbox SET status='files', created=?, reply=? WHERE id=?",
-                        (sent, json.dumps(reply) if reply else None, iid))
+            con.execute("UPDATE inbox SET status='files', created=?, reply=?, lane=? WHERE id=?",
+                        (sent, json.dumps(reply) if reply else None, self.lane(reply), iid))
         name = got.get("file_name") or ("photo.jpg" if msg.get("photo") else "video.mp4" if msg.get("video") else "file")
         con.execute("INSERT INTO attachments(iid,file_id,name,seen) VALUES(?,?,?,?)", (iid, got["file_id"], name, time.time()))
         return [] if row else [("react", mid, "👀")]
@@ -316,6 +326,7 @@ class App:
                 store.put(con, "epoch", secrets.token_hex(8))
                 store.put(con, "epoch_id", con.execute("SELECT coalesce(max(id),0) FROM inbox").fetchone()[0])
                 store.put(con, "foreign", [])
+                permissions.over(con)
                 store.notify(con, self.t("new_later" if self.running(con) else "new"))
                 return []
             if word == "/status" or bare in STATUS_WORDS:
@@ -330,8 +341,13 @@ class App:
         iid = store.enqueue(con, source, ext, text, mid)
         if not iid:
             return []
-        con.execute("UPDATE inbox SET created=?, reply=? WHERE id=?", (sent, json.dumps(reply) if reply else None, iid))
+        con.execute("UPDATE inbox SET created=?, reply=?, lane=? WHERE id=?", (sent, json.dumps(reply) if reply else None, self.lane(reply), iid))
         return [("react", mid, "👀")]
+
+    @staticmethod
+    def lane(reply):
+        """Ответ на сообщение с чужими словами ведём рядом: иначе они остались бы в основном разговоре и урезали бы его права до /new."""
+        return "side" if reply and "note" in reply else "main"
 
     @staticmethod
     def running(con, jobs=False):
@@ -356,7 +372,10 @@ class App:
         con.execute("UPDATE voices SET state='failed' WHERE state='pending'")
         for turn in turns:
             permissions.cancel(con, turn or "")
-        store.notify(con, self.t("stopped_queue", n=len(waiting)) if waiting else self.t("stopped" if turns else "idle"))
+        registry.told(self.modules, "on_stop", con)
+        freed = con.execute("SELECT 1 FROM grants WHERE state='on'").fetchone()
+        permissions.over(con)       # и у моста тоже
+        store.notify(con, self.t("stopped_queue", n=len(waiting)) if waiting else self.t("stopped" if turns else "grants_off" if freed else "idle"))
         return [("stop", t) for t in turns if t] + [("react", m, "") for m, in waiting]
 
     def press(self, con, cb):
@@ -365,20 +384,27 @@ class App:
         answer = None
         if verb == "pinfo" or data.startswith("x:info:"):      # вопрос и его кнопки остаются
             nonce = arg.removeprefix("info:")
-            live = permissions.is_open(con, nonce) if verb == "pinfo" else extend.asked(con, nonce)
+            live = permissions.is_open(con, nonce) or grants.known(con, nonce) if verb == "pinfo" else extend.asked(con, nonce)
             return [("callback", cb["id"], self.t("perm_sent" if live and permissions.send_details(con, nonce) else "outdated"))]
-        if verb in ("pyes", "pno") and permissions.press(con, verb, arg):
-            answer = self.t("allowed" if verb == "pyes" else "denied")
+        if verb in ("pyes", "pno", "pall") and (got := permissions.press(con, verb, arg)):
+            answer = got if isinstance(got, str) else self.t("denied" if verb == "pno" else "allowed")
             con.execute("UPDATE inbox SET progress=? WHERE status='running' AND turn=(SELECT turn FROM perms WHERE nonce=?)",
                         (time.time(), arg))
+            if isinstance(got, str):     # список прошедшего можно открыть и потом
+                return [("callback", cb["id"], answer), ("decided", mid, answer, [self.t("perm_more"), f"pinfo:{arg}"])]
         elif verb in ("again", "fresh") and arg.isdigit() and con.execute(
-                "UPDATE inbox SET status='new', lane='main', created=? WHERE id=? AND status IN ('failed','unsure')",
+                "UPDATE inbox SET status='new', lane=CASE lane WHEN 'routine' THEN lane ELSE 'main' END, created=? WHERE id=? AND status IN ('failed','unsure')",
                 (time.time(), int(arg))).rowcount:
             if verb == "fresh":
                 store.put(con, f"session:{self.brain.name}", None)
             answer = self.t("retrying")
+        elif verb == "r":
+            answer = routines.press(con, self.cfg, arg)
         elif verb == "x":
             answer = extend.press(con, arg)
+        elif data in ("s:passed", "s:done"):    # отдельным сообщением: кнопка бывает и под /status
+            store.notify(con, settings.passed_text(con, self.cfg, data == "s:passed"), html=True)
+            return [("callback", cb["id"], self.t("perm_sent"))]
         elif verb == "s":
             screen = settings.press(con, self.cfg, arg)
             return [("callback", cb["id"], "" if screen else self.t("outdated"))] + ([("screen", mid, *screen)] if screen else [])
@@ -386,7 +412,7 @@ class App:
             return [("callback", cb["id"], got[0]), ("decided", mid, got[0])] + ([("update", got[1])] if got[1] else [])
         elif verb == "m":
             answer = registry.button(self.modules, con, data)
-            return [("callback", cb["id"], self.t("outdated") if answer is None else str(answer))]
+            return [("callback", cb["id"], self.t("outdated") if answer is None else str(answer))] + [("decided", mid, str(answer))] * isinstance(answer, Done)
         if answer is None:
             return [("callback", cb["id"], self.t("outdated"))]
         return [("callback", cb["id"], answer), ("decided", mid, answer)]
@@ -410,7 +436,9 @@ class App:
         con = store.connect()
         try:
             with tx(con):
-                store.notify(con, self.status(con, login), html=True)
+                store.notify(con, self.status(con, login), 
+                             [[settings.t(self.cfg, "b_done"), "s:done"]] * bool(grants.day(con, False))
+                             + [[settings.t(self.cfg, "b_passed"), "s:passed"]] * bool(grants.day(con)) or None, html=True)
         finally:
             con.close()
 
@@ -423,7 +451,12 @@ class App:
                or self.t("st_free"),
                "session": self.t("st_going" if store.get(con, f"session:{self.brain.name}") else "st_new"),
                "modules": ", ".join(m.title for m in self.modules) or self.t("st_none")}
+        n, desk = len(grants.day(con)), self.cfg["permissions"].get("bridge") == "safe"
+        done, alone = len(grants.day(con, False)), self.cfg["permissions"].get("level") == "free"
         return "\n\n".join([self.t("status", **{k: permissions.soft(v, 600) for k, v in own.items()}),
+                            *[self.t("st_done", n=done)] * bool(done or alone),
+                            *[self.t("st_passed", n=n)] * bool(n or desk),
+                            *filter(None, [routines.status(con, self.cfg)]),
                             *map(dressed, registry.statuses(self.modules, con))])
 
     def voice_step(self, con):
@@ -528,10 +561,17 @@ class App:
         self.take(con, "main", self.NEXT + "ORDER BY id LIMIT 1")
 
     def side_step(self, con):
-        """Основная работа надолго занята: сообщение владельца не ждёт её, а получает короткий разговор рядом."""
+        """Основная работа надолго занята: сообщение владельца не ждёт её, а получает короткий разговор рядом. Туда же идут ответы
+        на сообщения с чужими словами."""
+        self.take(con, "side", "SELECT id,source,text,message_id,created,reply FROM inbox WHERE status='new' AND lane='side' ORDER BY id LIMIT 1")
         if con.execute("SELECT 1 FROM inbox m WHERE status='running' AND lane='main' AND (started<? OR EXISTS("
-                       "SELECT 1 FROM perms WHERE state='open' AND turn=m.turn))", (time.time() - self.limits["side_after"],)).fetchone():
+                       "SELECT 1 FROM perms WHERE state='open' AND turn=m.turn))", (time.time() - self.limits["side_wait"],)).fetchone():
             self.take(con, "side", self.NEXT + "AND source IN ('telegram','telegram-forwarded') ORDER BY id LIMIT 1")
+
+    def routine_step(self, con):
+        """Регулярные дела: по одному, рядом с перепиской."""
+        routines.step(con)
+        self.take(con, routines.LANE, "SELECT id,source,text,message_id,created,reply FROM inbox WHERE status='new' AND lane='routine' ORDER BY id LIMIT 1")
 
     def job_step(self, con):
         """Тихие задания модулей: по одному, рядом с перепиской, которую они не задерживают."""
@@ -558,7 +598,7 @@ class App:
                         full, given = self.compose(con, lane, iid, source, text, json.loads(reply) if reply else None)
                     con.execute("UPDATE inbox SET status='running', started=?, progress=NULL, turn=?, lane=?, mixed=? WHERE id=?",
                                 (time.time(), turn, lane, int(bool(given.get("foreign"))), iid))
-                    if given.get("foreign"):
+                    if given.get("foreign") or given.get("seen"):
                         store.mark_seen(con, turn)
                     session = store.get(con, f"session:{self.brain.name}") if lane == "main" else None
                     epoch = store.get(con, "epoch")
@@ -572,13 +612,23 @@ class App:
     def compose(self, con, lane, iid, source, text, reply):
         """Команда владельца и всё, что мозгу нужно знать к ней: каждый блок отдельно и с пометкой, что это данные."""
         blocks, given = [], {}
+        if more := con.execute("SELECT text FROM corrections WHERE iid=? ORDER BY id", (iid,)).fetchall():     # просьбу повторяют после сбоя
+            con.execute("UPDATE corrections SET given=1 WHERE iid=?", (iid,))
+            text = self.t("midway_again", text=text, body="\n\n".join(t for t, in more))
+        if lane == routines.LANE:
+            words, last, seen = routines.about(con, con.execute("SELECT ext_id FROM inbox WHERE id=?", (iid,)).fetchone()[0])
+            blocks.append(marked(self.cfg, "routine_block", words=words, body=still(cut(plain(last), 3000)) or "—"))
+            return "\n\n".join([*blocks, self.t("command", text=text)]), {"seen": seen}
         if lane == "side":
             busy = "; ".join(f"«{short(t)}»" for _, t, _ in self.running(con))
-            blocks.append(marked(self.cfg, "side_block", running=busy,
+            blocks.append(marked(self.cfg, "side_block" if busy else "card_block", running=busy, cli="zayka",
                                  body=pairs(con, self.cfg, "source IN ('telegram','plaud','button')") or "—"))
-        elif said := pairs(con, self.cfg, "lane='side' AND told IS NULL"):
+        if lane == "main" and (carry := store.get(con, "carry")) and carry["new"] == store.get(con, f"session:{self.brain.name}"):
+            blocks.append(marked(self.cfg, "tidy_block", body=pairs(con, self.cfg, "source IN ('telegram','plaud','button') AND lane='main'") or "—"))
+            given["carry"] = True
+        if lane != "side" and (said := pairs(con, self.cfg, "lane IN ('side','routine') AND told IS NULL", hide=True)):
             blocks.append(marked(self.cfg, "told_block", body=said))
-            given["told"] = con.execute("SELECT max(id) FROM inbox WHERE lane='side' AND status='done'").fetchone()[0]
+            given["told"] = con.execute("SELECT max(id) FROM inbox WHERE lane IN ('side','routine') AND status='done'").fetchone()[0]
         if source in OWN and lane == "main" and (lost := store.get(con, "missed", [])):
             blocks.append(marked(self.cfg, "missed_block", body=still("\n".join(t for _, t in lost))))
             given["missed"] = lost
@@ -590,6 +640,8 @@ class App:
             elif hint:
                 blocks.append(self.t("foreign_hint", at=time.strftime("%H:%M", time.localtime(hint["at"])), id=hint["id"],
                                      cli="zayka"))
+            if not reply and (cards := store.card_hint(con)):
+                blocks.append(self.t("card_hint", list="\n".join(f"{time.strftime('%H:%M', time.localtime(at))}. {about}" for at, about in cards)))
             if reply and not reply["foreign"]:
                 blocks.append(marked(self.cfg, "reply_block", body=still(reply["text"])))
         return ("\n\n".join([*blocks, self.t("command", text=text)]) if blocks else text), given
@@ -597,7 +649,7 @@ class App:
     def turn(self, con, turn, iid, source, text, full, session, epoch, given, lane, mid):
         result, error, buttons, lost, unstarted = None, None, None, False, False
         try:
-            result, lost = self.think(turn, source, full, session)
+            result, lost = self.think(turn, source, full, session, lane in ("main", "side"))
         except NotLoggedIn as e:
             unstarted = True
             error, buttons = self.t("login", brain=self.brain.name, text=short(text), error=e), ["again"]
@@ -606,6 +658,9 @@ class App:
             unstarted = getattr(e, "session_lost", False)
             why = str(e) if isinstance(e, ZaykaError) else self.t("internal", type=type(e).__name__)
             error, buttons = self.t("failed", error=why, text=short(text)), ["again"] + ["fresh"] * bool(session)
+        finally:
+            with self.drawing:      # после этого поздний черновик под ответом уже не появится
+                self.live.pop(turn, None)
         if self.closing.is_set():  # выключают посреди хода: после запуска владелец узнает, что исход неизвестен
             return
         if lane == "job":           # остановленное уже закрыл stop
@@ -620,6 +675,9 @@ class App:
             # Сессию храним и после /stop, но не после /new, нажатого во время хода.
             if result and result.session_id and same and lane == "main":
                 store.put(con, f"session:{self.brain.name}", result.session_id)
+                store.put(con, f"context:{self.brain.name}", {"size": result.context, "at": time.time()})
+                if given.get("carry"):
+                    store.put(con, "carry", None)
             if forwarded and not stopped and same:
                 remember_foreign(con, iid, text, result.text if result else "", mid)
             elif unstarted and given.get("foreign"):  # после прочих сбоев материал ждёт повтора этой же команды
@@ -627,14 +685,22 @@ class App:
             if result and given.get("missed"):
                 store.put(con, "missed", [m for m in store.get(con, "missed", []) if m not in given["missed"]])
             if result and given.get("told"):
-                con.execute("UPDATE inbox SET told=? WHERE lane='side' AND told IS NULL AND status='done' AND id<=?",
+                con.execute("UPDATE inbox SET told=? WHERE lane IN ('side','routine') AND told IS NULL AND status='done' AND id<=?",
                             (turn, given["told"]))
             if not stopped:
                 con.execute("UPDATE inbox SET status=?, result=?, tokens=? WHERE id=?",
                             ("done" if result else "failed", result.text if result and not forwarded else None,
                              result.tokens if result else 0, iid))
+            if not stopped and result:      # дописанное в последний миг: теперь это следующая просьба
+                for num, late in con.execute("SELECT id,text FROM corrections WHERE iid=? AND NOT given ORDER BY id", (iid,)).fetchall():
+                    store.enqueue(con, "telegram", f"late:{num}", late)
+                con.execute("UPDATE corrections SET given=1 WHERE iid=?", (iid,))
             permissions.cancel(con, turn)
-            if not stopped and error:
+            if lane == routines.LANE and not stopped:
+                routines.finished(con, self.cfg, con.execute("SELECT ext_id FROM inbox WHERE id=?", (iid,)).fetchone()[0], bool(result))
+            if lane == routines.LANE and result and routines.quiet(result.text):
+                pass        # само дело велит молчать, когда сказать нечего
+            elif not stopped and error:
                 label = {"again": "retry", "fresh": "retry_new"}
                 store.notify(con, error, [[self.t(label[b]), f"{b}:{iid}"] for b in buttons])
             elif not stopped:
@@ -645,7 +711,7 @@ class App:
                 if not forwarded:
                     store.put(con, f"answer:{con.execute('SELECT max(id) FROM outbox').fetchone()[0]}", source)
 
-    def think(self, turn, source, text, session):
+    def think(self, turn, source, text, session, show=False):
         """Возвращает (Result, прошлый разговор потерян)."""
         if source.endswith("-forwarded"):  # чужой текст: без инструментов и вне основного разговора
             # Памяти и инструкций модулей здесь нет намеренно: чужой текст не должен до них дотянуться.
@@ -664,24 +730,97 @@ class App:
         def cancelled():
             return turn in self.stopped or self.closing.is_set()
 
+        def progress(tool="", note="", text=""):
+            self.live[turn] = (tool, note, text)
+
+        kw = {"system": self.system(source), "workdir": config.workdir(self.cfg), "ask": ask, "cancelled": cancelled, "turn": turn}
+        if show and source in OWN:
+            kw["progress"] = progress
+        con = store.connect()
+        try:
+            carry = store.get(con, "carry") or {}
+        finally:
+            con.close()
+        tries = [session] + [carry.get("old")] * (carry.get("new") == session) + [None] if session else [None]
+        for n, one in enumerate(tries):
+            try:
+                return self.brain.run(text, one, **kw), bool(session) and one is None
+            except ZaykaError as e:
+                # session_lost: мозг ещё ничего не делал, поэтому повтор безопасен. Сначала разговор до уборки, потом новый.
+                if n == len(tries) - 1 or not getattr(e, "session_lost", False) or cancelled():
+                    raise
+
+    def system(self, source):
+        """Инструкции мозгу. Меняются редко: от их неизменности зависит, возьмёт ли он начало разговора из кеша."""
+        skills = ""
         from . import brains
         other = brains.neighbour(self.brain.name)
         if source in OWN:
             con = store.connect()
             try:
-                skills = extend.prompt(con)
+                skills = "\n\n".join(filter(None, [extend.prompt(con), self.t("midway", mark=store.owner_mark(con))]))
             finally:
                 con.close()
-        system = persona.system(self.cfg, config.home(), [*registry.prompts(self.modules), *([skills, self.t("self_code", cli=persona.cli_command(), src=config.workdir(self.cfg) / "zayka-src")] if source in OWN else []), *(
+        return persona.system(self.cfg, config.home(), [*registry.prompts(self.modules), *([skills, self.t("self_code", cli=persona.cli_command(), src=config.workdir(self.cfg) / "zayka-src")] if source in OWN else []), *(
             [self.t("neighbour", name=other[0], path=other[1])] if other else [])])
-        kw = {"system": system, "workdir": config.workdir(self.cfg), "ask": ask, "cancelled": cancelled, "turn": turn}
+
+    # ---------- уборка в паузе ----------
+    # Длинный разговор мозг перечитывает на каждый шаг. Пока владелец молчит, сжимаем копию и подменяем ею разговор. Эпоха прежняя,
+    # поэтому отметка о прочитанном чужом тексте остаётся: в выжимке он тоже есть.
+
+    def taken(self, con):
+        """Основной разговор кому-то нужен прямо сейчас."""
+        return self.closing.is_set() or bool(con.execute(
+            "SELECT 1 FROM inbox WHERE status IN ('new','files','running') AND lane='main' UNION ALL SELECT 1 FROM voices WHERE state='pending' "
+            "UNION ALL SELECT 1 FROM perms WHERE state='open' LIMIT 1").fetchone())
+
+    def tidy_step(self, con):
+        name, now = self.brain.name, time.time()
+        session, about = store.get(con, f"session:{name}"), store.get(con, f"context:{name}") or {"size": self.limits["tidy_from"], "at": 0}    # размер неизвестен: разговор от прежней версии
+        if not getattr(self.brain, "compact", None) or not session or about.get("size", 0) < self.limits["tidy_from"] \
+                or now - about["at"] < self.limits["tidy_after"] or now < store.get(con, "tidy_rest", 0) or self.taken(con):
+            return
+        epoch = store.get(con, "epoch")
         try:
-            return self.brain.run(text, session, **kw), False
-        except ZaykaError as e:
-            # session_lost: мозг ещё ничего не делал, поэтому повтор безопасен.
-            if not session or not getattr(e, "session_lost", False) or cancelled():
-                raise
-            return self.brain.run(text, None, **kw), True
+            got = self.brain.compact(session, system=self.system("telegram"), workdir=config.workdir(self.cfg),
+                                     cancelled=lambda: self.taken(con), keep=self.t("tidy_keep"))
+        except Exception as e:
+            from .brains import Cancelled
+            if isinstance(e, Cancelled):        # владелец написал: ему отвечает прежний разговор, а уборка подождёт
+                return
+            log(f"уборка: {e if isinstance(e, ZaykaError) else type(e).__name__}")
+            with con:
+                store.put(con, "tidy_rest", time.time() + TIDY_REST)
+            return
+        with tx(con):
+            if store.get(con, "epoch") != epoch or store.get(con, f"session:{name}") != session or self.taken(con):
+                return
+            store.put(con, f"session:{name}", got.session_id)
+            store.put(con, f"context:{name}", {"size": 0, "at": time.time()})
+            store.put(con, "carry", {"new": got.session_id, "old": session})
+        log(f"уборка: разговор сжат, было {about['size']} токенов, заняло {time.time() - now:.0f} с")
+
+    # ---------- черновик: чем занята ----------
+
+    def sketch(self, con, now):
+        tool, note, text = now
+        if text and not registry.replies(self.modules, con):
+            part, marked = split(closed(text), True)[-1]        # длинное показываем с конца
+            part = honest_links(part) if marked else permissions.soft(part)
+            return part or permissions.soft(plain(text)[-3000:])
+        words = persona.DOING.get(tool, persona.WORKING)[0 if self.cfg["language"] == "ru" else 1]
+        return f"<i>{permissions.soft(short(note, 120) if tool == 'Bash' and note else words)}…</i>"
+
+    def draft_step(self, con):
+        with self.drawing:
+            turn = next(reversed(list(self.live)), None)
+            if not turn or con.execute("SELECT 1 FROM perms WHERE state='open' AND turn=?", (turn,)).fetchone():
+                self.drawn = None
+                return
+            new, at = (turn, self.sketch(con, self.live[turn])), time.monotonic()
+            if not self.drawn or self.drawn[0] != new or at - self.drawn[1] > REDRAW:
+                self.drawn = (new, at)
+                self.tg.draft(int(turn.split("-")[0]), new[1])
 
     # ---------- исходящие ----------
 
@@ -741,6 +880,7 @@ class App:
         return True
 
     def deliver(self, con, oid, text, buttons, html):
+        about = store.get(con, f"about:{oid}")
         verb, _, nonce = (buttons[0][1] if buttons else "").partition(":")
         if verb != "pyes" or permissions.is_open(con, nonce):  # закрытый вопрос показывать незачем
             if html and verb != "pyes":
@@ -758,25 +898,28 @@ class App:
                         raise
                     log(f"{e}: сообщение не принято, пробую без кнопок")
                     try:
-                        self.tg.send_part(plain(part) if marked else part)
+                        mid = self.tg.send_part(plain(part) if marked else part)
                     except ApiError as again:
                         if again.code != 400:
                             raise
                 with con:
                     store.put(con, key, n + 1)
+                    if about is not None:
+                        store.card(con, mid, about)
+                self.drawn = None       # любое сообщение стирает черновик
                 if verb == "pyes" and last and mid:  # могли нажать на копии, которую мы только что убрали
                     state = con.execute("SELECT state FROM perms WHERE nonce=?", (nonce,)).fetchone()[0]
                     if state in ("yes", "no"):
                         self.act("decided", mid, self.t("allowed" if state == "yes" else "denied"))
         with con:
             con.execute("DELETE FROM outbox WHERE id=?", (oid,))
-            con.execute("DELETE FROM kv WHERE k=?", (f"sent:{oid}",))
+            con.execute("DELETE FROM kv WHERE k IN (?,?)", (f"sent:{oid}", f"about:{oid}"))
 
     def remind_step(self, con):
         with tx(con):  # перенос в outbox и удаление одной транзакцией: ни потерь, ни повторов
             for rid, text in con.execute("SELECT id,text FROM reminders WHERE due<=? ORDER BY due",
                                          (time.time(),)).fetchall():
-                store.notify(con, self.t("remind", text=text))
+                store.notify(con, self.t("remind", text=text), html=True)
                 con.execute("DELETE FROM reminders WHERE id=?", (rid,))
 
     def busy(self, con):
@@ -806,7 +949,8 @@ class App:
                 Step("умения", lambda con: extend.step(con, self.restart), 2),
                 Step("печатает", self.typing_step, 4), Step("долгая работа", self.nag_step, 30),
                 Step("команды", self.worker_step, .3, 5), Step("разговор рядом", self.side_step, 1, 5),
-                Step("задания", self.job_step, 1, 5),
+                Step("задания", self.job_step, 1, 5), Step("регулярные дела", self.routine_step, 5, 5),
+                Step("уборка", self.tidy_step, 15), Step("черновик", self.draft_step, 1.2),
                 Step("меню", lambda con: settings.menu_step(con, self.cfg, self.tg), 600),
                 Step("новые версии", lambda con: news.step(con, self.cfg), 600), *registry.steps(self.modules)]
 
@@ -888,10 +1032,11 @@ def run():
     os.environ["ZAYKA_HOME"] = str(config.home())
     con = store.connect(FILES)
     brain, failed = make_brain(cfg), []
-    modules = registry.load(lambda name: context(name, cfg, brain), cfg, failed)
+    tg = Telegram(sec["TELEGRAM_BOT_TOKEN"], sec["OWNER_ID"], config.home() / "last_message")
+    modules = registry.load(lambda name: context(name, cfg, brain, Groups(tg)), cfg, failed)
     if extend.loaded(con, failed):
         extend.again()
-    app = App(cfg, Telegram(sec["TELEGRAM_BOT_TOKEN"], sec["OWNER_ID"]), brain, modules)
+    app = App(cfg, tg, brain, modules)
     if failed:
         app.tell(con, app.t("module_failed", names=", ".join(failed)))
     app.recover(con, restart=True)
@@ -912,7 +1057,7 @@ def run():
         con.close()
     finally:  # мозг должен успеть остановить свой процесс, иначе тот продолжит работу без присмотра
         app.closing.set()
-        for name in ("команды", "разговор рядом", "задания"):
+        for name in ("команды", "разговор рядом", "задания", "регулярные дела", "уборка"):
             threads[name].join(timeout=10)
         held.close()
     if app.anew:
