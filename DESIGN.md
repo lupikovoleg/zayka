@@ -93,7 +93,8 @@ Python 3.11+, macOS на Apple Silicon. Ядро только на станда�
 ## Порядок выпуска
 Тег сразу доходит до людей с автообновлением, а опубликованное считается увиденным навсегда. Поэтому по порядку:
 1. В копии под другим именем заменить адрес репозитория в README.md, README.en.md, INSTALL.md и `.claude-plugin/plugin.json`.
-2. Поднять версию в `zayka/__init__.py` и `.claude-plugin/plugin.json`: они обязаны совпадать.
+2. Поднять версию в `zayka/__init__.py` и `.claude-plugin/plugin.json`: они обязаны совпадать. Прогнать тесты так, как их прогонит обновление
+   у людей, в его окружении: `python3 -c "from zayka.install import update; update.test('.')"`. Упавший там тест не даст обновиться никому.
 3. Настроить автора commit, которого не страшно показать всем: `git config user.email` с адресом noreply от GitHub.
 4. `python3 -m unittest discover -s tests`, затем `claude plugin validate .`.
 5. Сделать commit и проверить файлы вместе с историей: `ZAYKA_RELEASE=1 python3 -m unittest tests.test_install_release` и

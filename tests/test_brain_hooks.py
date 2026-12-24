@@ -139,6 +139,10 @@ class HookTest(Base):
 class VerdictTest(Base):
     def setUp(self):
         super().setUp()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("ZAYKA_PREFIX", None)    # при обновлении код проверяют в другой папке, а тут пути обычной установки
         self.out, self.zh = self.dir / "outside", self.dir / "home"
         self.out.mkdir(), (self.out / "x.txt").write_text("x"), (self.dir / "home").mkdir(exist_ok=True)
         config.save({"workdir": str(self.work), "modules": {"desktop": {"enabled": True}, "memory": {"enabled": True}}})
