@@ -1,0 +1,463 @@
+"""Codex: один процесс `codex app-server` на ход, JSON-RPC построчно через stdio."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from ..api import NotLoggedIn, PermissionAsk, Result, ZaykaError
+from .. import config, permissions, persona
+from . import common, judge
+
+APPS = [f"/Applications/{app}.app/Contents/Resources/{path}" for app in ("ChatGPT", "Codex")
+        for path in ("codex-cli/bin/codex", "codex")]
+RPC_LIMIT = 60
+FAREWELL = 1            # сколько после отмены ждать, что Codex закончит сам
+LOGIN = "Codex не вошёл в аккаунт. Войдите в приложении или в терминале: codex login"
+DENIED = "Недоступно: запрос отклонён."
+
+# Чем модель могла бы читать файлы или ходить наружу. Для think всё это выключено.
+OFF = ("shell_tool unified_exec apps plugins remote_plugin hooks multi_agent multi_agent_v2 view_image image_generation "
+       "memories goals browser_use browser_use_external computer_use in_app_browser code_mode code_mode_host "
+       "tool_suggest sleep_tool skill_mcp_dependency_install request_permissions_tool standalone_web_search").split()
+# У Зайки своя память, модуль memory. Воспоминания самого Codex в её разговорах не читаются и не пишутся.
+NO_MEMORY = {"features.memories": False, "memories.use_memories": False, "memories.generate_memories": False}
+PERSONAL = ("plugins", "remote_plugin", "apps")      # личное владельца, включает настройка personal
+# Всё остальное в think означает, что инструмент всё-таки сработал.
+PLAIN = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "hookPrompt"}
+
+# Списки ресурсов MCP не отключаются, но серверы в think выключены, и списки эти пустые.
+EMPTY = {"list_mcp_resources", "list_mcp_resource_templates"}
+
+
+def harmless(item: dict) -> bool:
+    return item.get("type") in PLAIN or (item.get("type") == "mcpToolCall" and item.get("server") == "codex"
+                                         and item.get("tool") in EMPTY)
+
+
+# Отказы в той форме, которую ждёт каждый запрос. Чего здесь нет, получает ошибку JSON-RPC.
+REFUSE = {
+    "item/commandExecution/requestApproval": {"decision": "decline"},
+    "item/fileChange/requestApproval": {"decision": "decline"},
+    "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
+    "item/tool/requestUserInput": {"answers": {}},
+    "mcpServer/elicitation/request": {"action": "decline", "content": None},
+    "item/tool/call": {"success": False, "contentItems": [{"type": "inputText", "text": DENIED}]},
+    "applyPatchApproval": {"decision": {"denied": {"rejection": DENIED}}},
+    "execCommandApproval": {"decision": {"denied": {"rejection": DENIED}}},
+}
+
+
+class Server:
+    """Процесс app-server. Читает отдельный поток, вопросы владельцу задаёт другой: ход при этом не замирает."""
+
+    def __init__(self, exe: str, cwd, env: dict, ask=None, cancelled=lambda: False, limit: float = common.TURN_LIMIT, turn=""):
+        self.turn_id, self.who = turn, ""      # чей ход: владельца, модуля или сторожа
+        self.ask, self.cancelled = ask, cancelled
+        self.inbox, self.asks = queue.Queue(), queue.Queue()
+        self.lock, self.n, self.pending = threading.Lock(), 0, 0
+        self.closed = False
+        self.changes: dict[str, list] = {}     # itemId -> правки файлов
+        self.cwd = str(cwd)
+        self.first: dict[str, tuple] = {}      # itemId -> что именно спросили первым
+        self.answers: dict[str, str] = {}      # ключ -> ответ владельца
+        self.resolved: set = set()             # запросы, которые сервер закрыл сам
+        self.p = common.spawn([exe, "app-server"], cwd, env, stderr=subprocess.DEVNULL)
+        self.patience = common.Patience(limit, self.p.pid, alive=bool(ask))
+        threading.Thread(target=self.read, daemon=True).start()
+        if ask:
+            threading.Thread(target=self.asking, daemon=True).start()
+
+    def __enter__(self):
+        try:
+            self.call("initialize", {"clientInfo": {"name": "zayka", "title": "Zayka", "version": "1"}})
+            self.write({"method": "initialized", "params": {}})
+        except BaseException:
+            self.__exit__(True)
+            raise
+        return self
+
+    def __exit__(self, failed, *_):
+        self.closed = True
+        known = {}
+        if not failed:      # дать серверу самому сохранить разговор
+            known = common.tree([self.p.pid])
+            try:
+                self.p.stdin.close()
+                self.p.wait(3)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        common.stop(self.p, known)
+        self.asks.put((None, None, False))     # отпустить поток вопросов
+
+    def read(self):
+        try:
+            for line in self.p.stdout:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(m, dict):
+                    self.inbox.put(m)
+        except (OSError, ValueError):
+            pass
+        self.inbox.put(None)
+        self.p.stdout.close()
+
+    def write(self, m: dict):
+        try:
+            with self.lock:
+                self.p.stdin.write(json.dumps(m, ensure_ascii=False) + "\n")
+                self.p.stdin.flush()
+        except (OSError, ValueError):
+            if not self.closed:
+                raise ZaykaError("Codex неожиданно завершился.") from None
+
+    def recv(self, wait: float = common.POLL) -> dict | None:
+        """Следующее сообщение или None, если пока тихо. Запросы сервера разбираются здесь же."""
+        try:
+            m = self.inbox.get(timeout=wait)
+        except queue.Empty:
+            return None
+        if m is None:
+            raise ZaykaError("Codex неожиданно завершился.")
+        if "method" in m:
+            pr = m["params"] = m.get("params") or {}
+            if "id" in m:
+                self.request(m)
+            elif m["method"] == "item/started" and pr.get("item", {}).get("type") == "fileChange":
+                self.changes[pr["item"]["id"]] = pr["item"].get("changes") or []
+            elif m["method"] == "item/fileChange/patchUpdated":
+                self.changes[pr.get("itemId")] = pr.get("changes") or []
+            elif m["method"] == "serverRequest/resolved":
+                self.resolved.add(pr.get("requestId"))
+        return m
+
+    def call(self, method: str, params: dict) -> dict:
+        self.n += 1
+        me, end = self.n, time.monotonic() + RPC_LIMIT
+        self.write({"id": me, "method": method, "params": params})
+        while True:
+            m = self.recv()
+            if m and m.get("id") == me and "method" not in m:
+                if "error" in m:
+                    raise RpcError(method, m["error"])
+                return m.get("result") or {}
+            if self.cancelled():
+                raise common.Cancelled
+            if time.monotonic() > end:
+                raise ZaykaError(f"Codex не ответил вовремя ({method}).")
+
+    # Запросы сервера
+
+    def request(self, m: dict):
+        pr = m["params"]
+        ask = self.to_ask(m["method"], pr) if self.ask else None
+        self.who = common.source(self.turn_id)  # посреди хода мозг мог прочитать пересланное
+        got = self.verdict(ask, pr) if ask else ""
+        if got == "allow":
+            self.write({"id": m["id"], "result": {"decision": "accept"}})
+        elif got == "deny" or ask and self.who == "scout":      # сторож только смотрит и владельца кнопками не беспокоит
+            self.write({"id": m["id"], "result": {"decision": "decline"}})
+        elif ask:
+            self.pending += 1
+            self.asks.put((m["id"], ask, got == "judge"))
+        elif m["method"] in REFUSE:
+            self.write({"id": m["id"], "result": REFUSE[m["method"]]})
+        else:
+            self.write({"id": m["id"], "error": {"code": -32601, "message": "not supported"}})
+
+    def verdict(self, ask: PermissionAsk, pr: dict) -> str:
+        """То же решение, что у хука Claude: "allow", "deny", "ask" или "judge"."""
+        try:
+            if ask.tool == "Bash":
+                plain = pr.get("kind") in (None, "command") and not pr.get("networkApprovalContext")
+                got = common.bash(ask.body, ask.cwd, self.who, True)
+                return "judge" if got == "allow" and not plain else got
+            files = [p for c in self.changes.get(pr.get("itemId"), []) for p in (c.get("path"), (c.get("kind") or {}).get("move_path")) if p]
+            got = {common.write(p, ask.cwd or self.cwd, self.who) for p in files}
+            if pr.get("grantRoot"):
+                got.add("ask")
+            return next((v for v in ("deny", "ask", "judge") if v in got), "allow" if got else "ask")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            return "ask"
+
+    def to_ask(self, method: str, pr: dict) -> PermissionAsk | None:
+        """Вопрос владельцу или None, если показать нечего: тогда отказ."""
+        item, why = pr.get("itemId") or "", pr.get("reason") or ""
+        cwd = pr.get("cwd") or ""
+        if not item:
+            return None
+        if method == "item/commandExecution/requestApproval":
+            net, kind, cmd = pr.get("networkApprovalContext"), pr.get("kind") or "command", pr.get("command") or ""
+            lines = [f"Доступ в сеть: {net.get('protocol')} {net.get('host')}"] if net else []
+            if cmd:
+                lines.append(("Ввод в запущенную команду:\n" if kind == "writeStdin" else "") + cmd)
+            tool, body = "Bash", "\n".join(lines)
+        elif method == "item/fileChange/requestApproval":
+            verbs = {"add": "Создать", "delete": "Удалить", "update": "Изменить"}
+            parts = []
+            for c in self.changes.get(item, []):
+                kind = c.get("kind") or {}
+                move = f" -> {kind['move_path']}" if kind.get("move_path") else ""
+                parts.append(f"{verbs.get(kind.get('type'), 'Изменить')} {c.get('path')}{move}\n{c.get('diff', '')}".rstrip())
+            if not parts:
+                return None
+            if pr.get("grantRoot"):
+                parts.insert(0, f"До конца хода разрешить запись в папку {pr['grantRoot']}")
+            tool, body = "Изменение файлов", "\n\n".join(parts)
+        else:
+            return None
+        if not body.strip():
+            return None
+        # Повтор того же действия идёт с тем же itemId. Но и другое действие (подкоманда, ввод, сеть) бывает
+        # с тем же itemId: ему нужен свой ключ, иначе оно пройдёт по чужому «да».
+        what = (tool, body, cwd)
+        key = item
+        if self.first.setdefault(item, what) != what:
+            key += ":" + hashlib.sha256(repr(what).encode()).hexdigest()[:12]
+        return PermissionAsk(tool=tool, body=body, why=why, cwd=cwd, key=key)
+
+    def asking(self):
+        while True:
+            rid, ask, weigh = self.asks.get()
+            try:
+                if self.closed:
+                    return
+                if rid in self.resolved:
+                    continue
+                if ask.key not in self.answers:
+                    try:
+                        got, ask.doubt, ask.what = judge.settle(self.turn_id, self.who, ask.tool, ask.body, ask.cwd or self.cwd, not weigh)
+                        ask.facts = permissions.facts({"tool_name": ask.tool, "tool_input": {"command": common.unwrap(ask.body)}})
+                        self.answers[ask.key] = "yes" if got == "safe" else "expired" if self.closed else self.ask(ask)
+                    except Exception:       # любой сбой вопроса означает отказ
+                        self.answers[ask.key] = "no"
+                if not self.closed:
+                    yes = self.answers[ask.key] == "yes"
+                    self.write({"id": rid, "result": {"decision": "accept" if yes else "decline"}})
+            except ZaykaError:
+                return                      # сервер умер, об этом скажет основной поток
+            finally:
+                self.pending -= 1
+
+    # Ход
+
+    def turn(self, thread: str, text: str, strict=False) -> Result:
+        tid, last, final, used, total = None, "", "", 0, None
+        me = self.n = self.n + 1
+        self.write({"id": me, "method": "turn/start",
+                    "params": {"threadId": thread, "input": [{"type": "text", "text": text}]}})
+        spent, tick = 0.0, time.monotonic()
+        while True:
+            m = self.recv() or {}
+            now = time.monotonic()
+            if not self.pending:
+                spent += now - tick
+            tick = now
+            if self.cancelled():
+                self.interrupt(thread, tid)
+                raise common.Cancelled
+            if self.patience.over(spent):
+                raise ZaykaError("Мозг не ответил вовремя, ход остановлен.")
+            method, pr = m.get("method"), m.get("params") or {}
+            if m.get("id") == me and not method:
+                if "error" in m:
+                    raise RpcError("turn/start", m["error"])
+                tid = m["result"]["turn"]["id"]
+            if pr.get("threadId") != thread:
+                continue                    # помощники Codex ведут собственные разговоры
+            if method == "turn/started":
+                tid = pr["turn"]["id"]
+            elif method in ("item/started", "item/completed"):
+                item = pr.get("item") or {}
+                if strict and not harmless(item):
+                    raise ZaykaError("Codex попытался применить инструмент при разборе чужого текста, разбор остановлен.")
+                if method == "item/completed" and item.get("type") == "agentMessage":
+                    last = item.get("text") or last
+                    if item.get("phase") == "final_answer":
+                        final = item.get("text") or final
+            elif method == "thread/tokenUsage/updated" and pr.get("turnId") == tid:
+                usage = pr.get("tokenUsage") or {}
+                if usage.get("total") != total:
+                    total = usage.get("total")
+                    used += (usage.get("last") or {}).get("totalTokens") or 0
+            elif method == "turn/completed" and pr["turn"].get("id") == tid:
+                if pr["turn"].get("status") != "completed":
+                    raise failure(pr["turn"].get("error"))
+                return Result(final or last, thread, used)
+
+    def interrupt(self, thread, tid):
+        """Попросить закончить самому, чтобы разговор сохранился целым. Недолго: дальше остановка силой."""
+        if not tid:
+            return
+        try:
+            self.write({"id": 0, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": tid}})
+            end = time.monotonic() + FAREWELL
+            while time.monotonic() < end:
+                m = self.recv(0.1) or {}
+                if m.get("method") == "turn/completed" and m["params"].get("threadId") == thread:
+                    return
+        except ZaykaError:
+            pass
+
+
+class RpcError(ZaykaError):
+    def __init__(self, method: str, error: dict):
+        text = str((error or {}).get("message"))
+        self.lost = (method == "thread/resume" and (error or {}).get("code") == -32600
+                     and text.startswith(("no rollout found for thread id", "invalid session id")))
+        super().__init__(f"Codex: ошибка {method} (код {(error or {}).get('code')}).")
+
+
+def failure(error: dict | None) -> ZaykaError:
+    """Только служебный код: в сообщении сервера бывают адреса и куски запроса."""
+    info = (error or {}).get("codexErrorInfo")
+    status = None
+    if isinstance(info, dict) and info:
+        info, body = next(iter(info.items()))
+        status = body.get("httpStatusCode") if isinstance(body, dict) else None
+    if info == "unauthorized" or status == 401:
+        return NotLoggedIn(LOGIN)
+    if info == "usageLimitExceeded":
+        return ZaykaError("Codex: лимит подписки исчерпан.")
+    code = info if isinstance(info, str) and re.fullmatch(r"\w{1,50}", info) else "без кода"
+    return ZaykaError(f"Codex: ход не завершён ({code}{f', {status}' if status else ''}).")
+
+
+class Codex:
+    name = "codex"
+
+    def __init__(self, cfg: dict, secrets: dict):
+        self.cfg, self.secrets = cfg, secrets
+        self.told: dict[str, str] = {}      # разговор -> system, который он уже знает
+        self.sandbox = cfg.get("sandbox") or "workspace-write"
+        if self.sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ZaykaError("Codex: sandbox может быть read-only, workspace-write или danger-full-access.")
+
+    def home(self) -> str | None:
+        """Личные правила Codex выполняют команды без нашего вопроса, а выключателя у app-server нет: проверено.
+        Поэтому при них даём ему отдельную папку, где из личного только вход и настройки."""
+        mine = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        if not any(mine.glob("rules/*.rules")):
+            return None
+        if not (mine / "auth.json").is_file():
+            raise ZaykaError("Codex: у тебя есть личные правила, которые выполняют команды без вопроса, а отделить их не "
+                             "получилось: вход хранится не в файле. Убери правила из папки rules или выбери мозгом Claude.")
+        own = config.home().expanduser().absolute() / "codex"
+        own.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in ("auth.json", "config.toml"):
+            link = own / name
+            if link.is_file() and not link.is_symlink():
+                # Codex обновил вход и положил на место ссылки новый файл. Старый вход уже не действует, поэтому новый
+                # возвращаем владельцу. Настройки и вход старее личного не трогаем: пусть лежат.
+                if name != "auth.json":
+                    continue
+                if link.stat().st_mtime < (mine / name).stat().st_mtime:
+                    os.replace(link, own / "auth.old.json")
+                else:
+                    config.write_private((mine / name).resolve(), link.read_text())
+            if not link.is_symlink() or os.readlink(link) != str(mine / name):
+                link.unlink(missing_ok=True)
+                link.symlink_to(mine / name)
+        return str(own)
+
+    def server(self, cwd, turn="", isolate=True, **kw) -> Server:
+        exe = common.find("codex", *APPS)
+        if not exe:
+            raise ZaykaError("Codex не найден. Установите приложение ChatGPT или Codex CLI.")
+        env = common.clean_env(self.secrets)
+        if turn:
+            env = common.turn_env(env, turn)
+        if isolate and (home := self.home()):
+            env["CODEX_HOME"] = home
+        return Server(exe, cwd, env, turn=turn, **kw)
+
+    @staticmethod
+    def login(s: Server) -> dict:
+        d = s.call("account/read", {"refreshToken": False})
+        if d.get("requiresOpenaiAuth") and not d.get("account"):
+            raise NotLoggedIn(LOGIN)
+        return d.get("account") or {}
+
+    @staticmethod
+    def options(cwd, model: str | None) -> dict:
+        opts = {"cwd": str(cwd), "approvalPolicy": "untrusted", "approvalsReviewer": "user"}
+        return {**opts, "model": model} if model else opts
+
+    def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="") -> Result:
+        if self.sandbox != "danger-full-access" or common.source(turn) in ("scout", common.PART):
+            # Штатный узкий выход: из песочницы выходит одна команда, а папка с секретами в неё не добавляется.
+            system += (f"\n\nКоманды, которые начинаются с {persona.cli_command()}, сразу запускай вне песочницы: "
+                       "sandbox_permissions со значением require_escalated. Внутри им недоступны база и сеть.")
+        system = system.replace(persona.cli_command(), common.SHORT)
+        # Папку с секретами здесь закрывает вопрос владельцу: untrusted спрашивает и о cat. Запрет чтения в профиле
+        # песочницы не годится: с ним и разрешённые владельцем команды остаются в песочнице и не работают.
+        # Ходам, где говорить мог посторонний, запись закрыта и в рабочей папке: её откроет только ответ владельца.
+        sandbox = "read-only" if common.source(turn) in ("scout", common.PART) else self.sandbox
+        opts = {**self.options(workdir, self.cfg.get("model")), "sandbox": sandbox, "developerInstructions": system,
+                "config": {**NO_MEMORY, "features.hooks": False, "notify": []}}
+        with self.server(workdir, turn, limit=common.turn_limit(), ask=ask, cancelled=cancelled) as s:
+            self.login(s)
+            if self.cfg.get("effort"):
+                opts["config"]["model_reasoning_effort"] = self.cfg["effort"]
+            if not self.cfg.get("personal"):
+                mine = s.call("config/read", {"cwd": str(workdir)}).get("config") or {}
+                opts["config"].update({f"features.{f}": False for f in PERSONAL},
+                                      mcp_servers={n: {"enabled": False} for n in mine.get("mcp_servers") or {}})
+            if session_id:
+                try:
+                    s.call("thread/resume", {**opts, "threadId": session_id, "excludeTurns": True})
+                except RpcError as e:
+                    say = "Codex: прошлый разговор не открывается. Начните новый: /new"
+                    raise common.session_lost(say) if e.lost else ZaykaError(say) from None
+                if self.told.get(session_id) != system:
+                    self.retell(s, session_id, system)
+            else:
+                session_id = s.call("thread/start", opts)["thread"]["id"]
+            self.told[session_id] = system
+            return s.turn(session_id, text)
+
+    @staticmethod
+    def retell(s: Server, thread: str, system: str):
+        """Продолженный разговор не замечает новых developerInstructions, поэтому добавляем их сообщением."""
+        try:
+            s.call("thread/inject_items", {"threadId": thread, "items": [{
+                "type": "message", "role": "developer",
+                "content": [{"type": "input_text", "text": "Действующие инструкции, прежние заменены:\n" + system}]}]})
+        except RpcError:
+            pass        # старый Codex так не умеет: останутся инструкции из начала разговора
+
+    def think(self, text, *, system, timeout=180) -> Result:
+        with tempfile.TemporaryDirectory(prefix="zayka-think-") as d, self.server(d, isolate=False, limit=timeout) as s:
+            self.login(s)
+            mine = s.call("config/read", {"cwd": d}).get("config") or {}
+            opts = self.options(d, self.cfg.get("think_model") or self.cfg.get("model"))
+            off = {f"features.{f}": False for f in OFF}
+            if self.cfg.get("think_effort"):
+                off["model_reasoning_effort"] = self.cfg["think_effort"]
+            off.update({
+                "web_search": "disabled", "project_doc_max_bytes": 0, "notify": [], "agents.enabled": False,
+                "mcp_servers": {n: {"enabled": False} for n in mine.get("mcp_servers") or {}},
+                "default_permissions": "zayka", "permissions": {"zayka": {"extends": ":read-only", "filesystem": {
+                    p: "deny" for p in [str(Path.home()), *common.secret_dirs()]}}}})
+            got = s.call("thread/start", {**opts, "ephemeral": True, "config": off,
+                                          "baseInstructions": system, "developerInstructions": ""})
+            # Старый Codex мог не понять профиль и взять песочницу из личных настроек, а там бывает полный доступ.
+            if (got.get("activePermissionProfile") or {}).get("id") != "zayka":
+                raise ZaykaError("Codex не включил запрет чтения файлов, разбор остановлен. Его нужно обновить.")
+            got = s.turn(got["thread"]["id"], text, strict=True)
+        return Result(got.text, None, got.tokens)
+
+    def check(self) -> str:
+        with tempfile.TemporaryDirectory(prefix="zayka-check-") as d, self.server(d) as s:
+            a = self.login(s)
+        plan = f", план {a['planType']}" if a.get("planType") else ""
+        return f"Codex: вход выполнен ({a.get('type') or 'свой поставщик'}{plan})"

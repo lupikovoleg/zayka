@@ -1,0 +1,21 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Личное и секретное: в репозитории этого быть не должно
+config.json
+secrets.json
+mail.json
+telegram.json
+*.session*
+*.db*
+*.log*
+.env*
+*.pem
+*.key
+.claude/settings.local.json

@@ -1,0 +1,12 @@
+{
+  "name": "zayka",
+  "description": "Зайка, личный помощник в Telegram",
+  "owner": { "name": "Zayka" },
+  "plugins": [
+    {
+      "name": "zayka",
+      "source": "./",
+      "description": "Личный помощник в Telegram для macOS: установка, проверка и обновление"
+    }
+  ]
+}
