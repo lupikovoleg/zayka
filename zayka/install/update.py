@@ -14,10 +14,10 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from .. import config, permissions, store
+from .. import config, net, permissions, store
 from . import paths, service
 
-GIT = "git"
+MOST = 200 * 2**20      # байтов в архиве с кодом
 IDLE = 1800     # сколько после кнопки ждать, пока Зайка закончит ход, секунд
 TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 KEEP_COPIES = 5
@@ -37,15 +37,12 @@ def key(version):
     return tuple(map(int, m.groups())) if m else (0, 0, 0)
 
 
-def git(*args, timeout=300):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+def web(url, to=None):
+    """Ответ GitHub текстом, а с to в файл. Программа git не нужна: на Mac без инструментов Apple её нет."""
     try:
-        r = subprocess.run([GIT, *args], capture_output=True, text=True, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Later(f"git не сработал ({type(e).__name__})") from None
-    if r.returncode:
-        raise Later(f"git {args[0]}: код {r.returncode}. Проверь связь и адрес репозитория")
-    return r.stdout
+        return net.text(url) if to is None else net.pull(url, to, MOST)
+    except net.Offline as e:
+        raise Later(f"GitHub не ответил ({e}). Проверь интернет") from None
 
 
 def source():
@@ -57,12 +54,14 @@ def source():
         raise Failed("адрес репозитория неизвестен. Переустанови Зайку из клона GitHub: bash install.sh")
     if re.search(r"[<>]|OWNER", url):
         raise Failed("в адресе репозитория заглушка вместо владельца")
+    if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/?", url):
+        raise Failed("обновления умею брать только с GitHub")
     return url
 
 
 def releases(url):
     """Только теги вида v1.2.3. Ветки и предварительные версии не берём."""
-    tags = re.findall(r"refs/tags/(\S+)$", git("ls-remote", "--tags", "--refs", "--", url, timeout=60), re.M)
+    tags = re.findall(r"refs/tags/(\S+)$", web(f"{url.rstrip('/')}/info/refs?service=git-upload-pack"), re.M)
     return sorted((t[1:] for t in tags if TAG.fullmatch(t)), key=key)
 
 
@@ -70,11 +69,14 @@ def fetch(url, version):
     folder = paths.prefix() / "versions"
     tmp = Path(tempfile.mkdtemp(dir=folder, prefix=".new-"))
     try:
-        git("clone", "--quiet", "--depth", "1", "--branch", f"v{version}", "--", url, str(tmp / "code"))
+        web(f"{url.rstrip('/').removesuffix('.git')}/archive/refs/tags/v{version}.tar.gz", tmp / "a.tgz")
+        (tmp / "code").mkdir()
+        if subprocess.run(["/usr/bin/tar", "-xzf", str(tmp / "a.tgz"), "-C", str(tmp / "code"), "--strip-components", "1"],
+                          stdin=subprocess.DEVNULL, capture_output=True).returncode:
+            raise Later("архив новой версии не распаковался")
         if paths.version(tmp / "code") != version:
             raise Failed(f"в теге v{version} лежит другая версия")
         test(tmp / "code")
-        shutil.rmtree(tmp / "code/.git", ignore_errors=True)
         target = folder / version
         if target.exists():  # осталась от неудачной попытки: включённую сюда не пускает main
             shutil.rmtree(target)

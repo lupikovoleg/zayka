@@ -22,6 +22,14 @@ def installed():
     return current().resolve() if (current() / "zayka/__init__.py").exists() else None
 
 
+def packed(name):
+    """Что приложение для Mac приносит рядом со своим Python: сначала копия, с которой работаем, потом само приложение."""
+    from . import mac
+    app = mac.here()
+    places = [Path(sys.executable).parents[1], *([app / "Contents/Resources/python"] if app else [])]
+    return next((p / name for p in places if (p / name).exists()), None)
+
+
 def version(root) -> str:
     """Версия из файла. Код при этом не выполняется."""
     try:

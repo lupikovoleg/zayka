@@ -79,6 +79,7 @@ struct Bond: Decodable, Equatable { var kind = "login", model = "", url = "", ke
 struct Pack: Decodable, Equatable { var version: String?, url: String?, notes: String?, how: String? }
 struct Versions: Decodable, Equatable { var core = "", own = false, new = "", auto = false, notes = "", app = Pack(), looked = 0.0 }
 
+struct Speech: Decodable, Equatable { let on: Bool; let size: Int; let busy: Bool }
 struct Login: Decodable, Equatable { let state: String; let text: String }
 struct Check: Decodable, Equatable { let part: String; let state: String; let text: String }
 struct Answer: Decodable, Equatable { let ask: String; let answer: String; let at: Double }

@@ -28,6 +28,8 @@ final class Model {
     var skills = Skills()
     var rights = Rights()
     var logins: [String: Login] = [:]
+    var speech: Speech?
+    var loaded: Int?            // сколько процентов распознавания речи уже скачано
     var inherited: [String: Int] = [:]
     var catalogs: [String: Catalog] = [:]
     var alarm: String?          // не получилось то, что человек только что нажал
@@ -47,6 +49,7 @@ final class Model {
             case "hello": self.lost = nil; self.reload(); self.slow()
             case "changed": self.reload()
             case "pair": self.pair.merge(e) { $1 }
+            case "speech": self.loaded = e["percent"] as? Int
             default: break
             }
         }
@@ -78,7 +81,12 @@ final class Model {
         }
     }
 
+    func hear() {
+        Task { if let v: Speech = try? await Core.shared.get("speech") { speech = v } }
+    }
+
     func slow() {
+        hear()
         Task { if let v: [String: Login] = try? await Core.shared.get("logins") { logins = v } }
         Task { if let v: [String: Int] = try? await Core.shared.get("inherited") { inherited = v } }
     }

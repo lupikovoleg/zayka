@@ -26,6 +26,23 @@ sign() {    # сервер меток времени Apple иногда не о�
   local n; for n in 1 2 3 4 5; do "${SIGN[@]}" "$@" 2>build/sign.log && return; sleep "$n"; done
   cat build/sign.log >&2; return 1
 }
+# Распознавание голосовых: одна программа без зависимостей, чтобы человеку не понадобился Homebrew.
+whisper() {
+  local v=1.9.2 sum=a6abd064fcca8b85e794d205abf328c522e9451db43a3eadc178b883b7d0e9cd dir; dir="$PWD/build/cache/whisper-$v"
+  if [ ! -x "$dir/bin/whisper-cli" ]; then
+    rm -rf "$dir"; mkdir -p "$dir/src"
+    curl -fsSL --retry 5 --retry-all-errors -o "$dir/src.tgz" "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v$v.tar.gz"
+    echo "$sum  $dir/src.tgz" | shasum -a 256 -c - >/dev/null
+    tar -xzf "$dir/src.tgz" -C "$dir/src" --strip-components 1
+    local map="-ffile-prefix-map=$dir/src=."
+    cmake -S "$dir/src" -B "$dir/make" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+      -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_METAL_EMBED_LIBRARY=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_SDL2=OFF \
+      -DCMAKE_C_FLAGS="$map" -DCMAKE_CXX_FLAGS="$map" >"$dir/log" 2>&1
+    cmake --build "$dir/make" --target whisper-cli -j 6 >>"$dir/log" 2>&1 || { tail -20 "$dir/log" >&2; return 1; }
+    mkdir -p "$dir/bin"; cp "$dir/make/bin/whisper-cli" "$dir/bin/"; strip -S -x "$dir/bin/whisper-cli" 2>/dev/null
+  fi
+  cp "$dir/bin/whisper-cli" "$1/bin/"; cp "$dir/src/LICENSE" "$1/bin/whisper-LICENSE.txt"
+}
 if [ "$MODE" = release ]; then
   mkdir -p build/cache
   if [ ! -f "build/cache/$PY" ]; then
@@ -34,14 +51,26 @@ if [ "$MODE" = release ]; then
   fi
   echo "$PY_SUM  build/cache/$PY" | shasum -a 256 -c - >/dev/null
   tar -xzf "build/cache/$PY" -C "$RES"
-  rm -rf "$RES/python/include" "$RES/python/share" "$RES"/python/lib/{tcl*,tk*,itcl*,thread*,libtcl*,libtk*,pkgconfig} "$RES"/python/lib/python3*/{test,idlelib,tkinter,turtledemo,ensurepip,site-packages} "$RES"/python/lib/python3*/lib-dynload/_tkinter*
+  rm -rf "$RES/python/include" "$RES/python/share" "$RES"/python/lib/{tcl*,tk*,itcl*,thread*,libtcl*,libtk*,pkgconfig} "$RES"/python/lib/python3*/{test,idlelib,tkinter,turtledemo,site-packages} "$RES"/python/lib/python3*/lib-dynload/_tkinter*
   find "$RES/python" -name __pycache__ -type d -prune -exec rm -rf {} +
+  whisper "$RES/python"
+  # Программа для Календаря: на чистом Mac собрать её нечем. Лежит рядом с Python и уходит в ту же папку, что и он.
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RES/core" "$RES/python/bin/python3" - "$RES/python/calendar" <<'EOF'
+import sys
+from pathlib import Path
+from zayka.modules.calendar import app
+box = Path(sys.argv[1])
+app.make(box / app.bundle().name, "-target", "arm64-apple-macos26.0")
+(box / "source").write_text(app.fingerprint())
+EOF
   # Готовый байт-код: без него каждый запуск компилировал бы всё заново, это лишняя секунда.
   "$RES/python/bin/python3" -m compileall -q -j 4 --invalidation-mode unchecked-hash "$RES"/python/lib/python3.13 >/dev/null || true
   "$RES/python/bin/python3" -m compileall -q --invalidation-mode checked-hash "$RES/core/zayka" >/dev/null    # свой код Зайка умеет править, поэтому сверяем с исходником
   find "$RES/python" -type f \( -name "*.so" -o -name "*.dylib" -o -perm +111 \) -print0 | while IFS= read -r -d '' f; do
-    if file -b "$f" | grep -q Mach-O; then sign "$f"; fi
+    if [[ "$f" != */calendar/* ]] && file -b "$f" | grep -q Mach-O; then sign "$f"; fi
   done
+  # Та же строка, что и у собранной на месте: на ней держится доступ, который человек уже дал.
+  sign --identifier zayka.calendar '-r=designated => identifier "zayka.calendar"' --entitlements calendar.plist "$RES"/python/calendar/*.app
 fi
 sign --entitlements entitlements.plist "$OUT"
 codesign --verify --deep --strict "$OUT"

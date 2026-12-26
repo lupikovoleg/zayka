@@ -91,6 +91,9 @@ struct Tray: View {
 final class Delegate: NSObject, NSApplicationDelegate {
     var openMain: (() -> Void)?
     func applicationDidFinishLaunching(_ n: Notification) {
+        #if !DEBUG
+        if Swap.shared.settle() { return NSApp.terminate(nil) }
+        #endif
         // Для проверок: открыть сразу нужный раздел и карточку.
         let env = ProcessInfo.processInfo.environment
         if let s = env["ZAYKA_SHOW"].flatMap(Part.init(rawValue:)) { Model.shared.section = s }

@@ -3,10 +3,9 @@ import html
 import json
 import re
 import time
-import urllib.request
 from pathlib import Path
 
-from . import permissions, persona, store
+from . import net, permissions, persona, store
 from .api import ZaykaError
 from .telegram import log
 
@@ -62,9 +61,7 @@ def told(url):
     if not m:
         return []
     try:
-        req = urllib.request.Request(f"{API}{m[1]}/releases?per_page=30", headers={"User-Agent": "zayka"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return [x for x in json.load(r) if not x.get("draft")]
+        return [x for x in json.loads(net.text(f"{API}{m[1]}/releases?per_page=30")) if not x.get("draft")]
     except Exception as e:
         log(f"описание версии: {type(e).__name__}")
         return []

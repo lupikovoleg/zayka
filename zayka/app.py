@@ -19,12 +19,13 @@ import threading
 import time
 from pathlib import Path
 
-from . import brains, config, extend, grants, news, permissions, persona, registry, routines, settings, spend, store
+from . import brains, config, extend, grants, news, permissions, persona, registry, routines, settings, spend, store, voice
 from .api import NotLoggedIn, ZaykaError
 from .brains import links
-from .install import doctor, mac, paths, service, setup
+from .install import doctor, mac, paths, service, setup, tools
 from .install import update as install_update
-from .modules import memory
+from .install import voice as speech_files
+from .modules import calendar, memory
 from .modules.memory import inherit, tidy
 from .modules.memory.note import parse
 from .modules.places import desk
@@ -498,6 +499,30 @@ def skill(con, name, on):
         restart(con)
 
 
+@do(slow=True)
+def put_calendar(con):
+    """macOS спросит о доступе сама, от имени программы «Зайка Календарь»."""
+    if calendar.app.call("request").get("access") != "full":
+        raise ZaykaError(calendar.app.NO_ACCESS)
+    cfg = config.load()
+    own = store.connect(calendar.SCHEMA)
+    try:
+        calendar.target(own, cfg)
+    except calendar.app.Unsure:
+        raise
+    except ZaykaError:      # своего рядом не создать: пишем в первый, где это можно
+        can = [c for c in calendar.app.call("calendars")["calendars"] if c["writable"]]
+        if not can:
+            raise ZaykaError("Календаря, в который можно писать, на этом Mac нет.") from None
+        settings.change(cfg, "modules", "calendar", "calendar", value=f"{can[0]['source']}/{can[0]['title']}")
+    finally:
+        own.close()
+    settings.change(cfg, "modules", "calendar", "enabled", value=True)
+    settings.change(cfg, "modules", "calendar", "ready", value=True)
+    with con:
+        restart(con)
+
+
 # ---------- почта и личный Telegram ----------
 
 def inbox_on(con):
@@ -877,6 +902,58 @@ def login(con, brain):
             store.put(con, "trouble", None)
             restart(con)
     return got
+
+
+@do(slow=True)
+def put_brain(con, brain):
+    """Поставить Claude Code или Codex, если их нет. Вход отдельно: он откроет браузер."""
+    if brain not in LINKS:
+        raise ZaykaError("Такого ИИ нет.")
+    cfg = config.load()
+    try:
+        brains.create(brain, cfg["brains"][brain], given()).exe()
+    except ZaykaError:
+        tools.put(brain)
+    return login_of(brain, cfg)
+
+
+# ---------- голосовые ----------
+
+hearing = threading.Lock()
+
+
+@do()
+def speech(con):
+    """Понимает ли голосовые в Telegram. size: сколько мегабайт осталось скачать."""
+    lack = speech_files.lacking()
+    return {"on": config.load()["voice"]["enabled"] and not voice.missing(), "size": round(sum(speech_files.MODELS[n][1] for n in lack) / 1e6), "busy": hearing.locked()}
+
+
+@do(slow=True)
+def put_speech(con):
+    if not hearing.acquire(blocking=False):
+        raise ZaykaError("Уже скачиваю.")
+    try:
+        lack = speech_files.lacking()
+        size, done, said = sum(speech_files.MODELS[n][1] for n in lack), 0, -1
+
+        def show(n):
+            nonlocal said
+            if (now := (done + n) * 100 // size) != said:
+                said = now
+                tell({"event": "speech", "percent": now})
+        for name in lack:
+            speech_files.download(name, show)
+            done += speech_files.MODELS[name][1]
+    finally:
+        hearing.release()
+    if left := voice.missing():
+        raise ZaykaError(f"Не хватает программы {', '.join(left)}. Обнови приложение Зайки.")
+    if not config.load()["voice"]["enabled"]:
+        with config.editing() as cfg:
+            cfg["voice"]["enabled"] = True
+        with con:
+            restart(con)
 
 
 # ---------- бот и служба ----------

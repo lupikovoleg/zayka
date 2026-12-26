@@ -216,6 +216,7 @@ class KindsTest(ProjectBase):
             self.assertEqual(self.names(), ["a/ (310)"])
 
 
+@unittest.skipUnless(P.repo.exe(), "нужен git")
 class GitTest(ProjectBase):
     def setUp(self):
         super().setUp()

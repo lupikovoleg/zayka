@@ -6,23 +6,30 @@ A personal Telegram assistant that lives on your Mac. Type or dictate a request 
 
 ## Get started
 
-**Copy this line into your Claude Code or Codex:**
+1. [Download the app](https://github.com/lupikovoleg/zayka/releases/latest): the `.dmg` file at the bottom of the page. It needs macOS 26 or newer and Apple Silicon.
+2. Open it, drag Zayka to Applications and launch her.
+
+She takes it from there: installs Claude Code or Codex if you have neither, helps you sign in and create a Telegram bot. You don't need the Terminal. You will need a Claude or ChatGPT subscription, or an API key.
+
+If Zayka is already installed, the app finds her together with her memory. They update together.
+
+> This is an early-stage project. The app and the setup prompts are in Russian for now, but Zayka can answer in English.
+
+### Without the app
+
+On macOS older than 26, copy this line into your Claude Code or Codex:
 
 ```
 Set up Zayka for me: https://github.com/lupikovoleg/zayka
 ```
 
-It walks you through the rest step by step. You type tokens and passwords into Terminal yourself; it never needs to see them.
+It walks you through step by step and can translate the prompts. You type tokens and passwords into Terminal yourself; it never needs to see them. The regular ChatGPT or Claude chat in a browser will not work.
 
-> This is an early-stage project. The regular ChatGPT or Claude chat in a browser will not work: you need Claude Code or Codex on your computer. Zayka can answer in English, but the setup prompts and some module messages are currently in Russian only. Your agent can translate them.
+## Mac app
 
-### Mac app
+The window shows her memory, tasks, groups, connections and permissions, and you can edit them. A small circle at the edge of the screen lets you speak, type or drop a link; you can turn it off in the settings.
 
-[Download the app](https://github.com/lupikovoleg/zayka/releases/latest): the `.dmg` file at the bottom of the page. It needs macOS 26 or newer and Apple Silicon.
-
-Since version 0.3.0 Zayka has a window: you can see and edit her memory, tasks, groups, connections and permissions. Newcomers do not need the Terminal, the app installs everything and walks you through the setup. If Zayka is already installed, the app finds her together with her memory.
-
-You can also call her by voice over any program: hold ⌥ Space, speak, release. You have three seconds to change your mind or fix the text. Speech is recognized on this Mac and never stored. The app is in Russian for now.
+You can also call her by voice over any program: hold ⌥ Space, speak, release. You have three seconds to change your mind or fix the text. Speech is recognized on this Mac and never stored.
 
 ## What it does
 
@@ -96,13 +103,13 @@ The bridge works only while that session is open. Reopen it after updating Zayka
 
 ## What you need
 
-- An Apple Silicon Mac and Python 3.11 or newer. The app brings its own Python.
+- An Apple Silicon Mac. Without the app, also Python 3.11 or newer.
 - Telegram and your own bot, free from [@BotFather](https://t.me/BotFather).
 - One of these:
   - [Claude Code](https://code.claude.com/docs) with your account, an API key, or another service that speaks the Anthropic Messages API;
   - Codex, which is included in the ChatGPT app for Mac. Your account or another service that speaks OpenAI Responses.
 - [OpenRouter](https://openrouter.ai) works with both: in the app, Connections, Change, Another service. Zayka tries the key and the model before switching.
-- For voice messages: `ffmpeg`, `whisper-cli` and a speech model, about 575 MB.
+- For Telegram voice messages: a speech model, about 575 MB, downloaded with a button in the app. Without the app you also need `ffmpeg` and `whisper-cli`.
 
 Requests use your own subscription or API key. Zayka does not answer while the Mac is asleep or off.
 

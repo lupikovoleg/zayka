@@ -43,6 +43,7 @@ struct ConnectionsView: View {
                     Line(s.name == "inbox" ? "Почта и личный Telegram" : s.title, look.about, icon: look.icon, hue: look.hue) {
                         if s.name == "inbox" { Button(s.on || s.can ? "Настроить" : "Подключить") { inbox = true } }
                         if s.on || s.can { Toggle(s.title, isOn: .init(get: { s.on }, set: { model.act("skill", ["name": s.name, "on": $0]) })).toggleStyle(.switch).controlSize(.small).labelsHidden() }
+                        else if s.name == "calendar" { Wait("Подключить", "Жду доступ") { try await Core.shared.raw("put_calendar") } }
                         else if s.name != "inbox" { Button("Подключить") { wait = s } }
                     }
                 }
@@ -84,8 +85,50 @@ struct ConnectionsView: View {
                     if l.state == "login" { LoginButton(brain: id) }
                     Button("Изменить") { link = Linked(id: id) }.help("Подписка, ключ или другой сервис")
                 } }
-                else { Button("Как установить") { NSWorkspace.shared.open(URL(string: id == "claude" ? "https://claude.com/claude-code" : "https://openai.com/codex")!) } }
+                else { PutButton(brain: id) }
             } else { ProgressView().controlSize(.small) }
+        }
+    }
+}
+
+/// Кнопка с долгим делом: пока идёт, вместо неё видно, чего ждём.
+struct Wait: View {
+    let title: String, word: String, work: () async throws -> Void
+    @Environment(Model.self) private var model
+    @State private var busy = false
+    init(_ title: String, _ word: String, work: @escaping () async throws -> Void) { self.title = title; self.word = word; self.work = work }
+    var body: some View {
+        if busy { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(word).font(.sub).foregroundStyle(Color.soft) } } else {
+            Button(title) {
+                busy = true
+                Task { do { try await work() } catch { model.alarm = error.localizedDescription }; busy = false; model.reload() }
+            }
+        }
+    }
+}
+
+/// Поставить Claude Code или Codex их же установщиком, без Терминала.
+struct PutButton: View {
+    let brain: String
+    @Environment(Model.self) private var model
+    var body: some View { Wait("Установить", "Ставлю, это пара минут") { model.logins[brain] = try await Core.shared.get("put_brain", ["brain": brain]) } }
+}
+
+/// Голосовые в Telegram: распознавание скачивается один раз.
+struct SpeechLine: View {
+    var icon: String?
+    @Environment(Model.self) private var model
+    var body: some View {
+        let s = model.speech
+        Line("Голосовые в Telegram", s?.on == true ? "Понимаю. Звук остаётся на этом Mac" : "Чтобы понимать их, скачаю распознавание речи\(s.map { $0.size > 0 ? ", \($0.size) МБ" : "" } ?? ""). Звук останется на этом Mac", icon: icon) {
+            if s?.on == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Готово") }
+            else if let n = model.loaded { HStack(spacing: 6) { ProgressView(value: Double(n), total: 100).frame(width: 70); Text("\(n)%").font(.sub).monospacedDigit().foregroundStyle(Color.soft) } }
+            else if s != nil {
+                Button("Скачать") {
+                    model.loaded = 0
+                    Task { do { try await Core.shared.raw("put_speech") } catch { model.alarm = error.localizedDescription }; model.loaded = nil; model.hear() }
+                }
+            }
         }
     }
 }

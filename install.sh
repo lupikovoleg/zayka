@@ -52,8 +52,8 @@ fi
 have() { if command -v "$1" >/dev/null 2>&1; then say "[есть] $2"; else say "[нет]  $2: $3"; fi; }
 if [ -n "$PY" ]; then say "[есть] Python: $PY"; else say "[нет]  Python 3.11+: brew install python"; fi
 if xcode-select -p >/dev/null 2>&1 || [ "$(command -v git)" != /usr/bin/git ]; then
-  have git "git" "нужен для обновлений, xcode-select --install"
-else say "[нет]  git: нужен для обновлений, xcode-select --install"; fi
+  have git "git" "нужен, чтобы Зайка могла править свой код, xcode-select --install"
+else say "[нет]  git: нужен, чтобы Зайка могла править свой код, xcode-select --install"; fi
 have claude "Claude Code" "нужен, если выберешь Claude"
 if command -v codex >/dev/null 2>&1 || [ -d /Applications/ChatGPT.app ] || [ -d /Applications/Codex.app ]; then
   say "[есть] Codex или приложение ChatGPT"

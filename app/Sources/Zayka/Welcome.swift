@@ -96,8 +96,9 @@ struct Welcome: View {
             } else { HStack { ProgressView().controlSize(.small); Text("Проверяю ключ") }.padding(.vertical, 10) }
         default:
             ForEach(["Напомни завтра в десять позвонить маме", "Запомни, кофе я пью без сахара", "Каждое утро присылай сводку новостей"], id: \.self) { t in
-                Line("«\(t)»") { Copy(text: t) }.padding(.vertical, 5); if t.first != "К" { Divider() }
+                Line("«\(t)»") { Copy(text: t) }.padding(.vertical, 5); Divider()
             }
+            SpeechLine().padding(.vertical, 5)
         }
     }
 
@@ -105,9 +106,9 @@ struct Welcome: View {
 
     private func who(_ id: String, _ title: String, _ icon: String) -> some View {
         let l = model.logins[id]
-        return Line(title, l.map { $0.state == "ok" ? "Уже на этом Mac и готов к работе" : $0.state == "login" ? "Откроется обычный вход в браузере" : "Сначала установи его" } ?? "Проверяю", icon: icon) {
+        return Line(title, l.map { $0.state == "ok" ? "Уже на этом Mac и готов к работе" : $0.state == "login" ? "Откроется обычный вход в браузере" : "Поставлю сама, Терминал не нужен" } ?? "Проверяю", icon: icon) {
             if l?.state == "ok" { good } else if l?.state == "login" { LoginButton(brain: id) } else if l != nil {
-                Button("Установить") { open(id == "claude" ? "https://claude.com/claude-code" : "https://openai.com/codex") }
+                PutButton(brain: id)
             } else { ProgressView().controlSize(.small) }
         }.padding(.vertical, 6)
     }

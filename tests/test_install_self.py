@@ -4,15 +4,18 @@ import os
 import plistlib
 import subprocess
 import sys
+import unittest
 from unittest import mock
 
 from tests import test_install as base
 from zayka import config, permissions, store
 from zayka.install import paths, service, update
+from zayka.modules.scout import repo
 
 own = importlib.import_module("zayka.install.self")
 
 
+@unittest.skipUnless(repo.exe(), "нужен git")
 class Self(base.Base):
     """Стоит 0.1.0, в «репозитории» лежит 0.2.0."""
 

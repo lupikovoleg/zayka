@@ -95,6 +95,7 @@ struct SettingsView: View {
                 Picker("Позвать поверх экрана", selection: $key) { ForEach(Voice.keys, id: \.id) { Text($0.title).tag($0.id) } }.onChange(of: key) { Voice.shared.listenKey() }
                 Text(ru(Voice.shared.keyTaken ? "Это сочетание занято другой программой. Выбери второе." : "Держи и говори, отпусти, и я начну. Или нажми коротко: пойму сама, когда ты закончишь. Речь распознаётся на этом Mac.")).font(.sub).foregroundStyle(Voice.shared.keyTaken ? AnyShapeStyle(Color.warn) : AnyShapeStyle(Color.soft))
             }
+            Section { SpeechLine() }
             Section("Виджет") {
                 Switch("Показывать поверх всех окон", "Кружок у края экрана: сказать, написать, бросить ссылку. Слушаю, только когда нажмёшь", on: .init(get: { Voice.shared.widget && shown }, set: { shown = $0; Voice.shared.setWidget($0) }))
             }

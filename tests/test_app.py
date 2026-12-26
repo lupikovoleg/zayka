@@ -278,6 +278,45 @@ class AppTests(LaneBase):
                 self.assertEqual(self.ok("settle"), {"done": True})
             self.assertEqual([app.paths.version(p) for p in go.call_args.args], ["0.0.1", app.paths.version(app.HERE)])
 
+    def test_put_brain(self):
+        class Brain:
+            there = False
+            def exe(self):
+                if not Brain.there:
+                    raise app.ZaykaError("нет")
+            def check(self):
+                raise NotLoggedIn("войди")
+        with mock.patch.object(app.brains, "create", lambda *a: Brain()), mock.patch.object(app.tools, "put", lambda n: setattr(Brain, "there", True)):
+            self.assertEqual(self.ok("put_brain", brain="claude")["state"], "login")
+            with mock.patch.object(app.tools, "put", side_effect=AssertionError("уже стоит")):
+                self.assertEqual(self.ok("put_brain", brain="claude")["state"], "login")
+        self.assertIn("нет", self.bad("put_brain", brain="gemini"))
+
+    def test_speech(self):
+        files, said = config.home() / "models", []
+        with config.editing() as cfg:
+            cfg["voice"]["enabled"] = False
+
+        def fake(name, show):
+            files.mkdir(exist_ok=True)
+            show(app.speech_files.MODELS[name][1])
+            (files / name).write_text("x")
+        with mock.patch.object(app.voice, "tool", return_value="/x"), mock.patch.object(app.speech_files, "download", fake), mock.patch.object(app, "tell", said.append):
+            self.assertEqual(self.ok("speech"), {"on": False, "size": 575, "busy": False})
+            self.ok("put_speech")
+            self.assertEqual(self.ok("speech"), {"on": True, "size": 0, "busy": False})
+        self.assertEqual(said[-1], {"event": "speech", "percent": 100})
+
+    def test_put_calendar(self):
+        cal = app.calendar
+        with mock.patch.object(cal.app, "call", return_value={"access": "denied"}):
+            self.assertIn("полный доступ", self.bad("put_calendar"))
+        answers = {"request": {"access": "full"}, "calendars": {"calendars": [{"id": "1", "title": "Дом", "source": "iCloud", "writable": True}]}}
+        with mock.patch.object(cal.app, "call", lambda op, **kw: answers[op]), mock.patch.object(cal, "target", side_effect=app.ZaykaError("не создать")):
+            self.ok("put_calendar")
+        got = config.load()["modules"]["calendar"]
+        self.assertEqual((got["enabled"], got["ready"], got["calendar"]), (True, True, "iCloud/Дом"))
+
     def test_remove_keeps_memory(self):
         config.set_secrets(TELEGRAM_BOT_TOKEN="1:x", OWNER_ID=1)
         self.ok("save_note", name="кофе", text="без сахара")

@@ -13,6 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_release as check  # noqa: E402
+from zayka.modules.scout import repo  # noqa: E402
 
 KEY = "sk-" + "a1B2" * 8
 MAIL = "ivan" + "@" + "firma.ru"
@@ -37,6 +38,7 @@ class Scan(unittest.TestCase):
         self.assertEqual(check.scan(KEY, check.own_words(), {check.mark(KEY)}), [])
 
 
+@unittest.skipUnless(repo.exe(), "нужен git")
 class History(unittest.TestCase):
     def test_deleted_secret_and_author(self):
         with tempfile.TemporaryDirectory() as d:

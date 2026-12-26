@@ -1,5 +1,4 @@
 """Приложение для Mac: предложить, скачать, проверить. Без сети и без настоящих «Программ»."""
-import io
 import os
 import plistlib
 import shutil
@@ -12,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from zayka import app, config, news, store  # noqa: E402
+from zayka import app, config, net, news, store  # noqa: E402
 from zayka.api import ZaykaError  # noqa: E402
 from zayka.install import mac, paths, update  # noqa: E402
 
@@ -38,7 +37,7 @@ class Mac(unittest.TestCase):
                   mock.patch.object(mac, "PLACES", (self.apps,)), mock.patch.object(mac, "fits", return_value=True), mock.patch.object(mac, "run", self.run_),
                   mock.patch.object(news, "running", return_value=self.root), mock.patch.object(news, "quiet", return_value=False),
                   mock.patch.object(update, "source", return_value=SOURCE), mock.patch.object(news, "told", lambda url: self.calls.append("github") or self.said),
-                  mock.patch("urllib.request.urlopen", lambda *a, **k: self.calls.append("dmg") or io.BytesIO(b"dmg"))):
+                  mock.patch.object(net, "pull", lambda *a: self.calls.append("dmg"))):
             p.start()
             self.addCleanup(p.stop)
         self.said = [self.release("0.3.0")]

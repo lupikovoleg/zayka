@@ -85,16 +85,32 @@ def run(*cmd):
                          f"или обнови их. {NO_TOOLS}")
 
 
+def make(app, *more):
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(PLIST))
+    run("/usr/bin/swiftc", "-O", *more, str(SOURCE), "-o", str(app / "Contents/MacOS/calendar"))
+
+
+def carried():
+    """Готовая программа из приложения для Mac, если она собрана из этого же исходника."""
+    box = paths.packed("calendar")
+    try:
+        return box / bundle().name if box and (box / "source").read_text() == fingerprint() else None
+    except OSError:
+        return None
+
+
 def build():
-    """Собирает, только если исходник изменился. Прежняя программа остаётся, пока новая не готова."""
+    """Берёт готовую или собирает, только если исходник изменился. Прежняя программа остаётся, пока новая не готова."""
     if ready():
         return
+    got = carried()
     # Без инструментов /usr/bin/swiftc лишь открыл бы окно установки, поэтому сначала спрашиваем о них.
     try:
         tools = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         tools = False
-    if not tools or not os.access("/usr/bin/swiftc", os.X_OK):
+    if not got and (not tools or not os.access("/usr/bin/swiftc", os.X_OK)):
         raise ZaykaError(NO_TOOLS)
     with locked(folder() / "build.lock"):
         if ready():
@@ -102,10 +118,11 @@ def build():
         tmp = Path(tempfile.mkdtemp(dir=folder(), prefix=".build-"))
         try:
             app = tmp / bundle().name
-            (app / "Contents/MacOS").mkdir(parents=True)
-            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(PLIST))
-            run("/usr/bin/swiftc", "-O", str(SOURCE), "-o", str(app / "Contents/MacOS/calendar"))
-            run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", BUNDLE, SIGN, str(app))
+            if got:
+                shutil.copytree(got, app, symlinks=True)
+            else:
+                make(app)
+                run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", BUNDLE, SIGN, str(app))
             (folder() / "source").unlink(missing_ok=True)
             if bundle().exists():
                 os.replace(bundle(), tmp / "old")

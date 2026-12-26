@@ -19,6 +19,29 @@ final class Swap {
         return ["/Applications", NSHomeDirectory() + "/Applications"].contains(up.path) && FileManager.default.isWritableFile(atPath: up.path) ? u : nil
     }
 
+    /// Открыли прямо с диска или из «Загрузок»: переносим себя в «Программы» и открываемся оттуда. Человек уже разрешил запуск,
+    /// поэтому метку «скачано» не переносим: с ней macOS запускала бы нас из временной папки, где не обновиться.
+    func settle() -> Bool {
+        let from = Bundle.main.bundleURL, to = URL(fileURLWithPath: "/Applications/Зайка.app")
+        guard home == nil, from.path.hasPrefix("/Volumes/") || from.path.contains("/AppTranslocation/") || from.path.hasPrefix(NSHomeDirectory() + "/Downloads/") else { return false }
+        if !FileManager.default.fileExists(atPath: to.path) {
+            let new = to.deletingLastPathComponent().appendingPathComponent(".zayka-\(UUID().uuidString).app")
+            guard Swap.run("/usr/bin/ditto", "--noqtn", from.path, new.path), (try? FileManager.default.moveItem(at: new, to: to)) != nil else {
+                try? FileManager.default.removeItem(at: new)
+                let a = NSAlert(); a.messageText = "Перетащи меня в «Программы»"; a.informativeText = "Сама не смогла: нет доступа к этой папке. Потом открой Зайку оттуда."; a.runModal()
+                return true
+            }
+        } else if let b = Bundle(url: to), b.bundleIdentifier != Bundle.main.bundleIdentifier || b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String != Swap.own { return false }
+        if let there = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").first(where: { $0.bundleURL?.path == to.path }) { return there.activate() }
+        return Swap.run("/usr/bin/open", "-n", to.path)
+    }
+
+    private static func run(_ exe: String, _ args: String...) -> Bool {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        do { try p.run() } catch { return false }
+        p.waitUntilExit(); return p.terminationStatus == 0
+    }
+
     func look(_ s: Zayka) {
         fresh = s.fresh
         guard let f = fresh, home != nil, tried != f.version else { return }

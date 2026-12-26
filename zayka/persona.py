@@ -73,8 +73,10 @@ TEXTS = {
     "files": ("{text}\n\n[Владелец приложил файлы, они уже на этом компьютере:\n{paths}]",
               "{text}\n\n[The owner attached files, they are already on this computer:\n{paths}]"),
     "no_caption": ("(без подписи)", "(no caption)"),
-    "voice_missing": ("Голосовые пока не понимаю: на компьютере не хватает {what}. Напиши текстом.",
-                      "I can't understand voice yet: {what} missing on the computer. Please type it."),
+    "voice_missing": ("Голосовые пока не понимаю, нужно один раз скачать распознавание речи. На Mac открой приложение Зайки: «Настройки», «Голос». "
+                      "Без приложения: команда zayka setup voice. А пока напиши текстом.",
+                      "I can't understand voice yet: speech recognition has to be downloaded once. On your Mac open the Zayka app: Settings, Voice. "
+                      "Without the app: zayka setup voice. Please type it for now."),
     "only_text": ("Понимаю текст, голосовые, фото и файлы. Такое сообщение пока не умею.",
                   "I understand text, voice, photos and files. This kind of message is not supported yet."),
     "broken_update": ("Не смог{ла|} разобрать твоё сообщение. Напиши иначе.",

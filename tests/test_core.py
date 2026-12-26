@@ -260,7 +260,7 @@ class IntakeTests(Base):
         self.app.hear = lambda d: voice.transcribe(d, self.app.cfg)
         self.say("", voice={"file_id": "F"})
         self.app.voice_step(self.con)
-        self.assertIn(voice.MODEL, self.notices()[0])
+        self.assertIn("скачать распознавание речи", self.notices()[0])
 
 
 class TurnTests(Base):

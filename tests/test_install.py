@@ -1,5 +1,6 @@
-"""Установка, настройка, служба, обновление. Без сети, launchctl, git и brew поддельные."""
+"""Установка, настройка, служба, обновление. Без сети, launchctl, GitHub и brew поддельные."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -9,17 +10,19 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from zayka import config, news, registry, store
-from zayka.api import NotLoggedIn
-from zayka.install import doctor, main, paths, service, setup, ui, update, voice
+from zayka import config, net, news, registry, store
+from zayka.api import NotLoggedIn, ZaykaError
+from zayka.install import doctor, main, paths, service, setup, tools, ui, update, voice
 
 ROOT = Path(__file__).resolve().parents[1]
+REAL_WEB = update.web
 TOKEN = "123456:" + "a" * 35
 LAUNCHCTL = """#!/bin/sh
 # Поддельный: загруженная служба это файл в папке состояния.
@@ -28,12 +31,6 @@ case "$1" in
   print) f="$S/$(basename "$2")"; [ -f "$f" ] || exit 113; echo "	pid = 4242" ;;
   bootstrap) touch "$S/$(basename "$3" .plist)" ;;
   bootout) rm -f "$S/$(basename "$2")" ;;
-esac
-"""
-GIT = """#!/bin/sh
-case "$1" in
-  ls-remote) cat "$FAKE_STATE/tags" ;;
-  clone) for last; do :; done; cp -R "$FAKE_STATE/release" "$last" ;;
 esac
 """
 
@@ -53,9 +50,18 @@ class Base(unittest.TestCase):
             "FAKE_STATE": str(self.state)}))
         os.environ.pop("ZAYKA_TURN", None)
         self.patch(mock.patch.object(service, "LAUNCHCTL", self.fake("launchctl", LAUNCHCTL)))
-        self.patch(mock.patch.object(update, "GIT", self.fake("git", GIT)))
+        self.patch(mock.patch.object(update, "web", self.github))
         self.patch(mock.patch.object(service, "healthy", return_value=True))
         self.patch(mock.patch("urllib.request.urlopen", side_effect=AssertionError("сеть в тестах запрещена")))
+
+    def github(self, url, to=None):
+        """Как GitHub: список меток и архив, в котором всё лежит в папке с именем версии."""
+        if to is None:
+            assert url.endswith("/info/refs?service=git-upload-pack"), url
+            return (self.state / "tags").read_text()
+        assert re.fullmatch(r"https://github\.com/someone/zayka/archive/refs/tags/v[\d.]+\.tar\.gz", url), url
+        with tarfile.open(to, "w:gz") as f:
+            f.add(self.state / "release", "zayka-x")
 
     def patch(self, p):
         self.addCleanup(p.stop)
@@ -268,7 +274,7 @@ class Voice(Base):
         body = b"model" * 10
         for digest, ok in ((hashlib.sha256(body).hexdigest(), True), ("0" * 64, False)):
             with mock.patch.dict(voice.MODELS, {"m.bin": ("https://x", len(body), digest)}), \
-                    mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)), \
+                    mock.patch.object(net, "pull", lambda url, to, most, show: to.write_bytes(body)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 if ok:
                     voice.download("m.bin")
@@ -278,9 +284,33 @@ class Voice(Base):
                     self.assertRaises(SystemExit, voice.download, "m.bin")
                 self.assertEqual(list((config.home() / "models").iterdir()), [])
 
+    def test_curl_goes_on_after_a_break(self):
+        """curl обрывается на середине, потом говорит, что докачать нельзя, потом отдаёт всё."""
+        self.patch(mock.patch.object(net, "PAUSE", 0))
+        self.patch(mock.patch.object(net, "CURL", self.fake("curl", """#!/bin/bash
+n=$(cat "$FAKE_STATE/n" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE_STATE/n"; echo "$*" >> "$FAKE_STATE/curl"
+for i in "$@"; do [ "$p" = -o ] && to=$i; p=$i; done
+case $n in 0) printf ab > "$to"; exit 56 ;; 1) [ -s "$to" ] || exit 1; exit 33 ;; 2) [ -e "$to" ] && exit 1; printf abcd > "$to" ;; 3) exit 22 ;; esac
+""")))
+        self.assertEqual(net.text("https://x"), "abcd")
+        self.assertIn("--proto =https", (self.state / "curl").read_text())
+        with self.assertRaises(net.Offline) as e:
+            net.text("https://x")
+        self.assertEqual((e.exception.refused, (self.state / "n").read_text()), (True, "4\n"))       # отказ не повторяем
+
+    def test_ai_installer(self):
+        good = '#!/bin/bash\necho "$CODEX_NON_INTERACTIVE$ANTHROPIC_API_KEY" > "$FAKE_STATE/ran"\n'
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x"}), mock.patch.object(net, "text", return_value=good):
+            tools.put("codex")
+        self.assertEqual((self.state / "ran").read_text(), "1\n")
+        for answer, word in (({"return_value": "<html>"}, "недоступен"), ({"side_effect": net.Offline(22)}, "недоступен"), ({"side_effect": net.Offline(6)}, "интернет"),
+                             ({"return_value": "#!/bin/sh\nexit 3\n"}, "не установился")):
+            with mock.patch.object(net, "text", **answer), self.assertRaisesRegex(ZaykaError, word):
+                tools.put("claude")
+
     def test_brew_only_after_consent(self):
         cfg = config.load()
-        with mock.patch("zayka.voice.tool", return_value=None), mock.patch.object(voice, "good", return_value=True), \
+        with mock.patch("zayka.voice.tool", return_value=None), mock.patch("zayka.voice.native", return_value=False), mock.patch.object(voice, "good", return_value=True), \
                 mock.patch.object(ui, "yes", side_effect=[True, False]), mock.patch.object(subprocess, "run") as run, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             voice.setup(cfg)
@@ -348,6 +378,17 @@ class Update(Base):
             self.assertIn("заглушка", self.run_main("update")[1])
             self.assertIn("заглушка", self.run_main("update", "--auto", "on")[1])
         self.assertEqual(paths.installed(), self.old)
+
+    def test_only_github(self):
+        (self.prefix / "source").write_text("https://example.com/a/zayka\n")
+        self.assertIn("только с GitHub", self.run_main("update")[1])
+        self.assertEqual(paths.installed(), self.old)
+
+    def test_real_answer_of_github(self):
+        tags = "003e5ea972ab9f0c refs/tags/v0.1.0\n00419712977ca refs/tags/v0.1.0^{}\n003e03b7e933 refs/tags/v0.10.0\n0000"
+        with mock.patch.object(update, "web", REAL_WEB), mock.patch.object(net, "text", side_effect=[tags, net.Offline(6)]):
+            self.assertEqual(update.releases("https://github.com/a/b"), ["0.1.0", "0.10.0"])
+            self.assertRaises(update.Later, update.releases, "https://github.com/a/b")
 
     def test_success(self):
         code, out = self.run_main("update")
@@ -456,11 +497,10 @@ class Update(Base):
 
     def news(self, body=None, hour=12):
         """Один проход проверки. body: описание выпуска на GitHub, None: GitHub не ответил."""
-        answer = mock.MagicMock()
-        answer.__enter__.return_value = io.StringIO(json.dumps([{"tag_name": "v0.2.0", "body": body}]))
+        answer = json.dumps([{"tag_name": "v0.2.0", "body": body}])
         with contextlib.closing(store.connect()) as con, mock.patch.object(news, "running", paths.installed), \
                 mock.patch.object(news.time, "localtime", lambda *a: mock.Mock(tm_hour=hour)), mock.patch.object(news, "log"), \
-                mock.patch("urllib.request.urlopen", **({"return_value": answer} if body else {"side_effect": OSError})):
+                mock.patch.object(net, "text", **({"return_value": answer} if body else {"side_effect": net.Offline(6)})):
             news.step(con, config.load())
             return news.waiting(con)
 

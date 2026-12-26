@@ -430,7 +430,7 @@ class Codex:
             raise ZaykaError("Codex: sandbox может быть read-only, workspace-write или danger-full-access.")
 
     def exe(self) -> str:
-        got = common.find("codex", *APPS)
+        got = common.find("codex", *APPS, Path.home() / ".local/bin/codex")
         if not got:
             raise ZaykaError("Codex не найден. Установите приложение ChatGPT или Codex CLI.")
         return got

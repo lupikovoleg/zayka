@@ -580,10 +580,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(list((self.root / "home/calendar").iterdir()), [])
 
     def test_no_apple_tools(self):
-        with mock.patch.object(app.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run, self.assertRaises(ZaykaError) as e:
+        with mock.patch.object(app.paths, "packed", return_value=None), \
+                mock.patch.object(app.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run, self.assertRaises(ZaykaError) as e:
             app.build()
         self.assertIn("xcode-select --install", str(e.exception))
         self.assertEqual(run.call_count, 1)     # до swiftc не дошло: он открыл бы окно
+
+    def test_ready_made_from_the_mac_app(self):
+        box = self.root / "box"
+        (box / app.bundle().name / "Contents/MacOS").mkdir(parents=True)
+        (box / app.bundle().name / "Contents/MacOS/calendar").write_text("готовая")
+        (box / "source").write_text("другой исходник")
+        with mock.patch.object(app.paths, "packed", return_value=box), mock.patch.object(app.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)):
+            self.assertRaises(ZaykaError, app.build)
+            (box / "source").write_text(app.fingerprint())
+            app.build()
+        self.assertTrue(app.ready())
+        self.assertEqual((app.bundle() / "Contents/MacOS/calendar").read_text(), "готовая")
 
     def test_signature_never_changes(self):
         """На этих двух строках держится доступ, который человек уже дал."""

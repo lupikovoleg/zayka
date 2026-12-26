@@ -11,10 +11,9 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
-from .. import news, persona, store
+from .. import net, news, persona, store
 from ..api import ZaykaError
 from . import paths, update
 
@@ -80,13 +79,10 @@ def genuine(app, version):
 def download(url, to):
     if not url.startswith(update.source().removesuffix(".git").rstrip("/") + "/releases/download/"):
         raise ZaykaError("Приложение лежит не там, где должно.")
-    size = 0
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "zayka"}), timeout=60) as r, open(to, "wb") as f:
-        while part := r.read(2**20):
-            size += len(part)
-            if size > MOST:
-                raise ZaykaError("Файл приложения слишком большой.")
-            f.write(part)
+    try:
+        net.pull(url, to, MOST)
+    except net.Offline:
+        raise ZaykaError("Не получилось скачать. Проверь интернет и место на диске.") from None
 
 
 def fetch(pack):
