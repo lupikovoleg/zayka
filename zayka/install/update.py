@@ -4,6 +4,7 @@
 Подпись не проверяется. Кто может выпустить тег, тот может запустить здесь что угодно."""
 import fcntl
 import importlib
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from pathlib import Path
 
@@ -30,6 +32,30 @@ class Failed(Exception):
 
 class Later(Failed):
     """Версия ни при чём: связь, занятость. Ночью попробуем снова."""
+
+
+# ---------- ход обновления ----------
+# Его видно в приложении, кто бы ни начал: кнопка, Telegram, ночь или Терминал. Файл, а не база: базу по дороге копируют и могут вернуть прежнюю.
+# start -> wait -> fetch -> test (part: доля проверки) -> wait -> switch -> done, ask (решает владелец) или failed (why, again: версия ни при чём, можно повторить).
+
+def show(step, version="", **more):
+    was = shown() or {}
+    config.write_private(paths.prefix() / "update.json", json.dumps({"step": step, "version": version or was.get("version", ""), "at": time.time(), **more}, ensure_ascii=False))
+
+
+def shown():
+    try:
+        return json.loads((paths.prefix() / "update.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def progress():
+    """Что показать сейчас. Процесса уже нет, а итога он не оставил: обновление прервалось."""
+    got = shown()
+    if got and got["step"] not in ("done", "failed", "ask") and (got["step"] != "start" or time.time() - got["at"] > 20) and not paths.locked(paths.prefix() / "update.lock"):
+        return {**got, "step": "failed", "why": "обновление прервалось", "again": True}
+    return got
 
 
 def key(version):
@@ -75,8 +101,9 @@ def fetch(url, version):
                           stdin=subprocess.DEVNULL, capture_output=True).returncode:
             raise Later("архив новой версии не распаковался")
         if paths.version(tmp / "code") != version:
-            raise Failed(f"в теге v{version} лежит другая версия")
-        test(tmp / "code")
+            raise Failed("выпуск собран с ошибкой: внутри другая версия")
+        show("test", version, part=0)
+        test(tmp / "code", lambda part: show("test", version, part=part))
         target = folder / version
         if target.exists():  # осталась от неудачной попытки: включённую сюда не пускает main
             shutil.rmtree(target)
@@ -98,11 +125,26 @@ def clean(root, *args):
             raise Failed("новая версия зависла на проверке") from None
 
 
-def test(root):
-    r = clean(root, "-m", "unittest", "discover", "-s", "tests")
-    if r.returncode or not re.search(r"^Ran [1-9]\d* test", r.stderr, re.M):
-        print(r.stderr[-6000:])
-        raise Failed("тесты новой версии не прошли")
+def test(root, tell=lambda part: None):
+    """Файлы тестов одновременно, на половине ядер. Не прошедший повторяем один: на занятом Mac тест мог просто не дождаться своего."""
+    files = sorted((Path(root) / "tests").glob("test_*.py"), key=lambda f: -f.stat().st_size)      # большие вперёд, иначе последний держит всех
+    one = lambda f: (f, clean(root, "-m", "unittest", "discover", "-s", "tests", "-p", f.name))
+    count = lambda r: int((re.findall(r"^Ran (\d+) test", r.stderr, re.M) or [-1])[-1])
+    good = lambda r: count(r) >= 0 and (not r.returncode or not count(r) and "NO TESTS RAN" in r.stderr)     # в файле могут быть одни помощники
+    size, done, ran, bad = sum(f.stat().st_size for f in files), 0, 0, []
+    with ThreadPoolExecutor(max(2, min(6, (os.cpu_count() or 2) // 2))) as pool:
+        for job in as_completed([pool.submit(one, f) for f in files]):
+            f, r = job.result()
+            done, ran = done + f.stat().st_size, ran + max(count(r), 0)
+            bad += [f] * (not good(r))
+            tell(round(done / size, 2))
+    for f in bad:
+        _, r = one(f)
+        if not good(r):
+            print(r.stderr[-6000:])
+            raise Failed("новая версия не прошла проверку")
+    if not ran:
+        raise Failed("в новой версии нет тестов")
 
 
 def busy():
@@ -228,6 +270,8 @@ def auto(on):
 def wait_idle():
     end = time.monotonic() + IDLE
     while busy():
+        if (shown() or {}).get("step") != "wait":
+            show("wait", held=(shown() or {}).get("step") == "test")      # второй раз ждём уже после проверки
         if time.monotonic() > end:
             raise Later("всё это время шла работа")
         time.sleep(1)
@@ -282,11 +326,15 @@ def run(want, check, scheduled, ready=ready):
     ready()
     try:
         print("Скачиваю и проверяю тестами...")
+        show("fetch", new)
         target = fetch(url, new)
         if "+" in old.name:  # местные правки: слить, проверить и спросить владельца
-            return importlib.import_module(f"{__package__}.self").merge(target)
+            importlib.import_module(f"{__package__}.self").merge(target)
+            return show("ask", new)      # вопрос о местных правках ждёт в Telegram
         ready()     # пока шли тесты, могла прийти команда
+        show("switch", new)
         switch(old, target)
+        show("done", new)
     except Failed as e:
         if not isinstance(e, Later):
             skip.write_text(new + "\n")
@@ -323,5 +371,7 @@ def main(argv):
         try:
             pushed(rest[0][1:]) if "--button" in flags else run(rest[0][1:] if rest else "", "--check" in flags, "--scheduled" in flags)
         except Failed as e:
+            if "--check" not in flags and shown():
+                show("failed", why=str(e), again=isinstance(e, Later))
             raise SystemExit(f"Не обновлено: {e}.") from None
     return 0

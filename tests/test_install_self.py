@@ -222,6 +222,7 @@ class Self(base.Base):
         self.put()
         self.ok("update", "--scheduled")
         self.assertEqual(self.name(), "0.1.0+local.1")  # без кнопки ничего
+        self.assertEqual(update.progress()["step"], "ask")
         self.assertEqual(self.guard()[0], 0)
         self.assertEqual(self.name(), "0.2.0+local.2")
         text = (paths.installed() / "zayka/core.py").read_text()

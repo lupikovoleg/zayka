@@ -13,6 +13,38 @@ struct Zayka: Decodable, Equatable {
     var ready: Bool, running: Bool, service: String, installed: Bool, version: String, bot: String, update: String
     var now: [Now], today: [Done], soon: [Soon], trouble: Trouble?, polled: Double, queue: Int
     var fresh: Fresh?
+    var updating: Moving?
+    var looping: Bool?          // падает сразу после каждого запуска
+    var unreached: Double?      // когда последний раз не достучалась до Telegram
+    /// Пока обновление ждёт или проверяет, важнее то, чем она занята: вопрос, лимит, вход. Перезапуск важнее всего.
+    func shows(_ m: Moving) -> Bool { m.step == "switch" || m.going && now.isEmpty && trouble == nil && running }
+}
+/// Почему она не отвечает. Перезапуск помогает только в первых двух случаях.
+enum Ill { case hung, stuck, waking, offline, blocked }
+/// Ход обновления ядра. Начать его могли и в Telegram, и ночью: шаг пишет само обновление.
+struct Moving: Decodable, Equatable {
+    var step = "", version = "", at = 0.0, part: Double?, held: Bool?, why: String?
+    var going: Bool { !step.isEmpty && !["done", "failed", "ask"].contains(step) }
+    /// Доля всего пути. Назад не идёт. nil: ждём, и сколько, неизвестно.
+    var all: Double? {
+        switch step {
+        case "fetch": 0.05
+        case "test": 0.1 + 0.8 * (part ?? 0)
+        case "wait": held == true ? 0.9 : nil
+        case "switch": 0.95
+        default: nil
+        }
+    }
+    var word: String {
+        switch step {
+        case "wait": "Сначала закончу текущее дело"
+        case "fetch": "Скачиваю"
+        case "test": "Проверяю новую версию"
+        case "switch": "Перезапускаюсь, скоро вернусь"
+        default: "Начинаю"
+        }
+    }
+    var count: String { switch step { case "fetch": "Шаг 1 из 3"; case "test": "Шаг 2 из 3"; case "switch": "Шаг 3 из 3"; default: "" } }
 }
 /// Новая версия приложения: скачана, проверена и ждёт замены.
 struct Fresh: Decodable, Equatable { let version: String; let path: String }

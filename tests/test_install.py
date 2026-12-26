@@ -448,6 +448,47 @@ class Update(Base):
             self.assertNotIn("bootout", (self.state / "calls").read_text())
             self.assertEqual([p.name for p in (self.prefix / "versions").iterdir()], ["0.1.0"])
 
+    def test_steps_are_shown(self):
+        """Ход виден снаружи: от кнопки до итога."""
+        seen, write = [], update.show
+        with mock.patch.object(update, "show", lambda step, *a, **kw: (seen.append(step), write(step, *a, **kw))):
+            news.launch("0.2.0")
+            self.assertEqual(update.progress()["step"], "start")
+            self.assertEqual(self.run_main("update", "--button", "v0.2.0")[0], 0)
+        self.assertEqual([s for n, s in enumerate(seen) if not n or seen[n - 1] != s], ["start", "fetch", "test", "switch", "done"])
+        self.assertEqual({k: update.progress()[k] for k in ("step", "version")}, {"step": "done", "version": "0.2.0"})
+
+    def test_failure_is_shown(self):
+        self.release("0.2.0", "self.fail()")
+        self.assertEqual(self.run_main("update")[0], 1)
+        got = update.progress()
+        self.assertEqual((got["step"], got["version"], got["again"], got["why"]), ("failed", "0.2.0", False, "новая версия не прошла проверку"))
+        update.show("start", "0.2.0")
+        self.assertEqual(update.progress()["step"], "start")        # процесс ещё поднимается
+        update.show("test", "0.2.0", part=0.5)
+        self.assertEqual((update.progress()["step"], update.progress()["again"]), ("failed", True))     # процесса уже нет
+        with mock.patch.object(paths, "locked", return_value=True):
+            self.assertEqual(update.progress()["step"], "test")
+
+    def test_groups_retry_and_helpers(self):
+        """Файл без тестов не ошибка, случайный сбой повторяется, доля растёт до единицы."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tests").mkdir()
+            put = lambda name, body: (Path(d) / "tests" / name).write_text(body)
+            put("test_a.py", "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
+            put("test_help.py", "x = 1\n")
+            put("test_once.py", f"import os, unittest\nclass T(unittest.TestCase):\n    def test(self):\n        p = {str(Path(d) / 'was')!r}\n"
+                                "        first = not os.path.exists(p); open(p, 'w').close(); self.assertFalse(first)\n")
+            parts = []
+            update.test(d, parts.append)
+            self.assertEqual((len(parts), parts[-1], parts), (3, 1.0, sorted(parts)))
+            put("test_bad.py", "import nothing_like_this\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertRaises(update.Failed, update.test, d)
+            for name in ("test_a.py", "test_once.py", "test_bad.py"):
+                (Path(d) / "tests" / name).unlink()
+            self.assertRaises(update.Failed, update.test, d)
+
     def test_tests_see_no_secrets(self):
         self.release("0.2.0", f"self.assertNotIn('SECRET_X', os.environ); self.assertNotEqual(os.environ['ZAYKA_HOME'], {str(config.home())!r})")
         with mock.patch.dict(os.environ, {"SECRET_X": "1"}):
@@ -491,7 +532,7 @@ class Update(Base):
         self.release("0.2.0", "self.fail()")
         self.run_main("update", "--button", "v0.2.0")
         self.run_main("update", "--button", "v0.7.0")
-        self.assertIn("тесты новой версии не прошли", self.said()[0][0])
+        self.assertIn("новая версия не прошла проверку", self.said()[0][0])
         self.assertIsNone(self.said()[0][1])
         self.assertIn("больше нет", self.said()[1][0])
 

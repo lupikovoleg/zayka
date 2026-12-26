@@ -11,7 +11,6 @@ struct SettingsView: View {
     @State private var checking = false
     @AppStorage("check.last") private var checked = ""
     @State private var allow = SMAppService.mainApp.status == .requiresApproval
-    @State private var busy = ""
     @AppStorage("widget.on") private var shown = true
     @State private var remove = false
     @AppStorage("voice.key") private var key = "option"
@@ -57,10 +56,10 @@ struct SettingsView: View {
                 if icon == "girl" { Text(ru("Видна, пока приложение открыто. В папке программ и после выхода остаётся зайчик.")).font(.sub).foregroundStyle(Color.soft) }
             }
             Section("Работа на этом Mac") {
-                Line("Работа в фоне", busy.isEmpty ? model.state?.running == true ? "Включаюсь вместе с Mac сама и отвечаю в Telegram, даже когда окно закрыто" : "Сейчас не работаю" : busy) {
-                    if !busy.isEmpty { ProgressView().controlSize(.small) }
-                    else if model.state?.running == true { Button("Перезапустить") { serve("restart", "Перезапускаюсь, это до минуты") }; Button("Остановить") { serve("stop", "Останавливаюсь") } }
-                    else { Button("Запустить") { serve("start", "Запускаюсь") } }
+                Line("Работа в фоне", model.serving.isEmpty ? model.state?.running == true ? "Включаюсь вместе с Mac сама и отвечаю в Telegram, даже когда окно закрыто" : "Сейчас не работаю" : model.serving + ", это до минуты") {
+                    if !model.serving.isEmpty { ProgressView().controlSize(.small) }
+                    else if model.state?.running == true { Button("Перезапустить") { model.serve("restart") }; Button("Остановить") { model.serve("stop") } }
+                    else { Button("Запустить") { model.serve("start") } }
                 }
                 Switch("Показывать приложение при входе в Mac", "Окно, значок в строке меню и голос по клавише. В Telegram отвечаю и без этого", on: $start).onChange(of: start) {
                     do { if start { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch { start = SMAppService.mainApp.status == .enabled }
@@ -103,9 +102,5 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func serve(_ act: String, _ word: String) {
-        busy = word
-        Task { do { try await Core.shared.raw("serve", ["act": act]) } catch { model.alarm = error.localizedDescription }; model.reload(); busy = "" }
-    }
     private func rename() { model.act("rename", ["name": name]) }
 }

@@ -184,8 +184,13 @@ class App:
     # ---------- приём ----------
 
     def telegram_step(self, con):
-        updates = self.tg.call("getUpdates", wait=40, timeout=25, offset=store.get(con, "offset", 0), limit=PAGE,
-                               allowed_updates=["message", "callback_query", "my_chat_member"])
+        try:
+            updates = self.tg.call("getUpdates", wait=40, timeout=25, offset=store.get(con, "offset", 0), limit=PAGE,
+                                   allowed_updates=["message", "callback_query", "my_chat_member"])
+        except Exception:   # по этой отметке окно на Mac отличает пропавшую связь от зависания
+            with tx(con):
+                store.put(con, "poll_failed", time.time())
+            raise
         old = self.gap(con, len(updates))
         for upd in updates:
             self.tg.note(upd)
@@ -1040,9 +1045,25 @@ def scrub_env(token):
             del os.environ[k]
 
 
+def rise(con):
+    """Прошлый запуск не попрощался: значит, упал. По этим отметкам окно на Mac видит падения по кругу."""
+    now = time.time()
+    with tx(con):
+        if store.get(con, "up"):
+            store.put(con, "crashes", [*store.get(con, "crashes", []), now][-10:])
+        store.put(con, "up", now)
+
+
+def leave(con):
+    """Обычная остановка это не падение."""
+    with tx(con):
+        store.put(con, "up", 0)
+
+
 def run():
     held = lock()
     first = store.connect(FILES)
+    rise(first)
     extend.boot(first)          # может вернуть прошлую версию расширения, поэтому раньше настроек
     first.close()
     cfg, sec = config.load(), config.secrets()
@@ -1055,6 +1076,7 @@ def run():
     tg = Telegram(sec["TELEGRAM_BOT_TOKEN"], sec["OWNER_ID"], config.home() / "last_message")
     modules = registry.load(lambda name: context(name, cfg, brain, Groups(tg)), cfg, failed)
     if extend.loaded(con, failed):
+        leave(con)
         extend.again()
     app = App(cfg, tg, brain, modules)
     if failed:
@@ -1074,6 +1096,7 @@ def run():
         log("останавливаюсь")
         con = store.connect(FILES)
         extend.stopped(con)
+        leave(con)
         con.close()
     finally:  # мозг должен успеть остановить свой процесс, иначе тот продолжит работу без присмотра
         app.closing.set()
@@ -1081,4 +1104,7 @@ def run():
             threads[name].join(timeout=10)
         held.close()
     if app.anew:
+        con = store.connect(FILES)
+        leave(con)
+        con.close()
         extend.again()

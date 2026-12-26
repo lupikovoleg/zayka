@@ -40,6 +40,28 @@ class AppTests(LaneBase):
         self.assertFalse(self.con.in_transaction)
         return got["error"]
 
+    # ---------- жива ли она ----------
+
+    def test_service_between_falls_is_on(self):
+        for pid, there, word in ((77, True, "on"), (0, True, "on"), (None, True, "off"), (None, False, "none")):
+            with mock.patch.object(app.service, "state", return_value=pid), mock.patch.object(app.service, "plist", return_value=Path("/" if there else "/нет")):
+                got = self.ok("state")
+            self.assertEqual((got["service"], got["running"]), (word, False))
+
+    def test_looping(self):
+        now = time.time()
+        for falls, want in (([], False), ([now - 60, now - 30], False), ([now - 70, now - 40, now - 10], True),
+                            ([now - 200, now - 170, now - 140], False), ([now - 9000, now - 8000, now - 10], False)):
+            with self.con:
+                store.put(self.con, "crashes", falls)
+            self.assertIs(self.ok("state")["looping"], want, falls)
+
+    def test_unreached(self):
+        self.assertEqual(self.ok("state")["unreached"], 0)
+        with self.con:
+            store.put(self.con, "poll_failed", 5)
+        self.assertEqual(self.ok("state")["unreached"], 5)
+
     # ---------- дела ----------
 
     def test_tasks(self):

@@ -83,6 +83,11 @@ struct Tray: View {
         Button("Открыть окно") { open(id: "main"); NSApp.activate() }
         Toggle("Виджет поверх экрана", isOn: .init(get: { Voice.shared.widget }, set: { Voice.shared.setWidget($0) }))
         SettingsLink { Text("Настройки…") }
+        if let s = model.state, s.ready, model.lost == nil {
+            let off = !s.running && s.service != "on"
+            Button(off ? "Запустить Зайку" : "Перезапустить Зайку") { model.serve(off ? "start" : "restart") }
+                .disabled(!model.serving.isEmpty || s.updating?.step == "switch")
+        }
         Divider()
         Button("Выйти") { NSApp.terminate(nil) }
     }

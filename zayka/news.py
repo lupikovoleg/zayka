@@ -144,9 +144,10 @@ def press(con, cfg, arg):
 
 def launch(version):
     """Отдельное задание launchd: обновление останавливает службу, а с ней остановило бы и само себя."""
-    from .install import service
+    from .install import service, update
     if service.state(service.NOW):
         return
     service.bootout(service.NOW)
+    update.show("start", version)
     service.write_plist(service.NOW, service.command("update", "--button", f"v{version}"), RunAtLoad=True)
     service.bootstrap(service.NOW)

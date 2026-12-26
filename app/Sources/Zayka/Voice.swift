@@ -529,7 +529,7 @@ struct VoiceView: View {
             words("Сначала познакомимся", "Это пара минут"); act("Начать") { voice.close(); NSApp.activate(); (NSApp.delegate as? Delegate)?.openMain?() }; round("Закрыть", "xmark") { voice.close() }
         case .offline: words("Нет интернета", model.she("Просьбу сохранила", "Просьбу сохранил")); round("Закрыть", "xmark") { voice.close() }
         case .asleep:
-            words("Сейчас я не работаю", model.she("Просьбу сохранила", "Просьбу сохранил")); act("Запустить") { model.act("serve", ["act": "start"]); voice.close() }
+            words("Сейчас я не работаю", model.she("Просьбу сохранила", "Просьбу сохранил")); act("Запустить") { model.serve("start"); voice.close() }
             round("Закрыть", "xmark") { voice.close() }
         case .failed: words("Не получилось", voice.answer, lines: 3); round("Закрыть", "xmark") { voice.close() }
         case nil: EmptyView()

@@ -263,6 +263,26 @@ class IntakeTests(Base):
         self.assertIn("скачать распознавание речи", self.notices()[0])
 
 
+class AliveTests(Base):
+    """По этим отметкам окно на Mac отличает пропавшую связь от зависания и от падений по кругу."""
+
+    def test_lost_connection_is_noted(self):
+        with mock.patch.object(self.tg, "call", side_effect=ZaykaError("нет связи")), self.assertRaises(ZaykaError):
+            self.app.telegram_step(self.con)
+        self.assertFalse(self.con.in_transaction)
+        self.assertAlmostEqual(store.get(self.con, "poll_failed"), time.time(), delta=5)
+        self.assertIsNone(store.get(self.con, "polled"))
+
+    def test_only_falls_are_counted(self):
+        core.rise(self.con)
+        core.leave(self.con)
+        core.rise(self.con)
+        self.assertEqual(store.get(self.con, "crashes", []), [])
+        for _ in range(12):
+            core.rise(self.con)
+        self.assertEqual(len(store.get(self.con, "crashes")), 10)
+
+
 class TurnTests(Base):
     def test_session_continues_and_new_resets(self):
         self.say("a"), self.work(), self.say("b"), self.work()

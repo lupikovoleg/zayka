@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 
 enum Part: String, CaseIterable, Identifiable {
@@ -35,6 +36,10 @@ final class Model {
     var alarm: String?          // не получилось то, что человек только что нажал
     var inSettings = false      // ошибку показывает то окно, где нажали
     var lost: String?           // с программой нет связи совсем
+    var ill: Ill?
+    var serving = ""            // запускаем, останавливаем или перезапускаем её прямо сейчас
+    @ObservationIgnored private var bad: (what: Ill, since: TimeInterval)?
+    @ObservationIgnored private let net = NWPathMonitor()
     var pair: [String: Any] = [:]
     var task: TaskPick?         // что открыто справа в «Делах»
     var seen = false            // данные пришли хоть раз: до этого пустой список ничего не значит
@@ -55,6 +60,44 @@ final class Model {
         }
         Core.shared.onLost = { [weak self] why in self?.lost = why }
         Core.shared.start()
+        net.start(queue: .global(qos: .utility))
+        // Зависшая она ничего не меняет, и сообщить об этом некому: смотрим сами.
+        Task { while true {
+            try? await Task.sleep(for: .seconds(20))
+            if !loading, let v: Zayka = try? await Core.shared.get("state", ["app": Swap.own]), v != state { state = v }
+            examine()
+        } }
+    }
+
+    /// Отличить зависание от пропавшей связи и от падений по кругу. Время без сна Mac: после пробуждения ей нужна минута.
+    func examine() {
+        let v = diagnosis()
+        if v != ill { ill = v }
+    }
+
+    private func diagnosis() -> Ill? {
+        guard let s = state, lost == nil, s.ready, serving.isEmpty, s.updating?.step != "switch", s.running || s.service == "on" else { bad = nil; return nil }
+        let now = Date.now.timeIntervalSince1970
+        if s.running, s.looping != true {
+            if now - s.polled < 180 { bad = nil; return nil }
+            if now - (s.unreached ?? 0) < 180 { bad = nil; return net.currentPath.status == .satisfied ? .blocked : .offline }
+        }
+        if s.looping == true { return .stuck }
+        let what: Ill = s.running ? .hung : .stuck, up = ProcessInfo.processInfo.systemUptime
+        if bad?.what != what { bad = (what, up) }
+        return up - bad!.since > 60 ? what : .waking
+    }
+
+    /// Запустить, остановить, перезапустить: из настроек, с главной и из строки меню.
+    func serve(_ act: String) {
+        guard serving.isEmpty else { return }
+        serving = act == "stop" ? "Останавливаюсь" : act == "start" ? "Запускаюсь" : "Перезапускаюсь"
+        ill = nil; bad = nil
+        Task {
+            do { try await Core.shared.raw("serve", ["act": act]) } catch { alarm = error.localizedDescription }
+            if let v: Zayka = try? await Core.shared.get("state", ["app": Swap.own]) { state = v }
+            serving = ""; examine(); reload()
+        }
     }
 
     /// Всё сразу: данные лежат рядом на диске, и разделы потом открываются без ожидания.
@@ -71,6 +114,7 @@ final class Model {
             // Одинаковое не присваиваем: иначе окно перерисовывалось бы зря.
             if let v = try? await s, v != state { let woke = v.ready != state?.ready; state = v; if woke { Voice.shared.wake() } }
             if let state { Swap.shared.look(state) }
+            examine()
             if let v = try? await t, v != tasks { tasks = v }
             if let v = try? await n { if v != notes { notes = v }; seen = true }
             if let v = try? await g, v != groups { groups = v }
@@ -113,9 +157,21 @@ final class Model {
         guard let s = state else { return ("Просыпаюсь", .secondary) }
         if lost != nil { return ("Нет связи", .orange) }
         if !s.ready { return ("Нужна настройка", .orange) }
+        if let m = s.updating, s.shows(m) { return ("Обновляюсь", .green) }
+        if !serving.isEmpty { return (serving, .orange) }
+        if !s.running, s.service != "on" { return (she("Остановлена", "Остановлен"), .orange) }
+        switch ill {
+        case .hung: return ("Не отвечаю", .orange)
+        case .stuck: return ("Не запускаюсь", .orange)
+        default: break
+        }
         if s.trouble != nil { return ("Нужна помощь", .orange) }
-        if !s.running { return (s.service == "off" || s.service == "none" ? she("Остановлена", "Остановлен") : "Просыпаюсь", .orange) }
-        if Date.now.timeIntervalSince1970 - s.polled > 180 { return ("Нет интернета", .orange) }
+        switch ill {
+        case .offline: return ("Нет интернета", .orange)
+        case .blocked: return ("Нет связи с Telegram", .orange)
+        case .waking: return ("Просыпаюсь", .orange)
+        default: if !s.running { return ("Просыпаюсь", .orange) }
+        }
         return (s.now.isEmpty ? "На связи" : "Работаю", .green)
     }
 

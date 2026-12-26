@@ -95,9 +95,15 @@ struct Hero: View {
         }
         let him = s.brain == "codex" ? "Codex" : "Claude", other = s.brain == "codex" ? "Claude" : "Codex", spare = s.brain == "codex" ? "claude" : "codex"
         if !s.ready { return Words(top: "Начнём", big: "Давай познакомимся", sub: "Подключим бота и выберем, чем мне думать.", pose: .happy) }
-        if !s.running {
-            return s.service == "on" ? Words(top: "Секунду", big: "Просыпаюсь", pose: .side) :
-                Words(top: "Сейчас", big: model.she("Я остановлена", "Я остановлен"), sub: "Память цела. Могу запуститься прямо сейчас.", button: "Запустить", icon: "play.fill", pose: .down) { model.act("serve", ["act": "start"]) }
+        if let m = s.updating, s.shows(m) { return Words(top: "Сейчас", big: "Обновляюсь до \(m.version)", sub: "\(m.word). Память и дела останутся.", pose: .think) }
+        if !model.serving.isEmpty { return Words(top: "Секунду", big: model.serving, sub: "Это до минуты. Память и дела останутся.", pose: .side) }
+        if !s.running, s.service != "on" {
+            return Words(top: "Сейчас", big: model.she("Я остановлена", "Я остановлен"), sub: "Память цела. Могу запуститься прямо сейчас.", button: "Запустить", icon: "play.fill", pose: .down) { model.serve("start") }
+        }
+        switch model.ill {
+        case .hung: return Words(top: "Нужна помощь", big: model.she("Я зависла и не отвечаю", "Я завис и не отвечаю"), sub: "Память цела. Перезапусти меня, это до минуты.", button: "Перезапустить", icon: "arrow.clockwise", pose: .down) { model.serve("restart") }
+        case .stuck: return Words(top: "Нужна помощь", big: "Не могу запуститься", sub: "Память цела. Если перезапуск не поможет, нажми «Проверить» в настройках.", button: "Перезапустить", icon: "arrow.clockwise", pose: .down) { model.serve("restart") }
+        default: if !s.running { return Words(top: "Секунду", big: "Просыпаюсь", pose: .side) }
         }
         if let t = s.trouble, s.now.isEmpty {
             if t.kind == "limit" {
@@ -110,8 +116,13 @@ struct Hero: View {
             return Words(top: n.waits ? "Жду тебя" : "Сейчас", big: n.title, sub: n.waits ? "Вопрос с кнопками уже в Telegram." : s.queue > 0 ? "Следом ещё \(plural(s.queue, "просьба", "просьбы", "просьб"))." : "Работаю с \(When.time(n.at)).",
                          button: n.waits ? "Открыть чат" : "Остановить", icon: n.waits ? "bubble.left.fill" : "stop.fill", pose: n.waits ? .side : .think) { n.waits ? model.openChat() : model.act("stop") }
         }
-        if Date.now.timeIntervalSince1970 - s.polled > 180 { return Words(top: "Сейчас", big: "Нет интернета", sub: "Вернусь сама, когда он появится.", pose: .listen) }
-        if !s.update.isEmpty { return Words(top: "На связи", big: "Вышла версия \(s.update)", sub: "Перезапущусь на пару минут. Память и дела останутся.", button: "Обновить", icon: "arrow.down.circle", pose: .happy) { model.act("update", ["version": s.update]) } }
+        switch model.ill {
+        case .offline: return Words(top: "Сейчас", big: "Нет интернета", sub: model.she("Вернусь сама, когда он появится.", "Вернусь сам, когда он появится."), pose: .listen)
+        case .blocked: return Words(top: "Сейчас", big: "Нет связи с Telegram", sub: model.she("Сеть есть, но он не отвечает. Вернусь сама, когда заработает.", "Сеть есть, но он не отвечает. Вернусь сам, когда заработает."), pose: .listen)
+        case .waking: return Words(top: "Секунду", big: "Просыпаюсь", pose: .side)
+        default: break
+        }
+        if !s.update.isEmpty { return Words(top: "На связи", big: "Вышла версия \(s.update)", sub: "Займёт несколько минут. Память и дела останутся.", button: "Обновить", icon: "arrow.down.circle", pose: .happy) { model.act("update", ["version": s.update]) } }
         let next = s.soon.first.map { "Ближайшее: \(When.full($0.at))." } ?? "Напиши мне в Telegram, и я займусь делом."
         return Words(top: "На связи", big: model.she("Свободна и готова помочь", "Свободен и готов помочь"), sub: next)
     }

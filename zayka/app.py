@@ -102,6 +102,13 @@ def done_today(con):
     return out
 
 
+def looping(con):
+    """Падает сразу после каждого запуска: launchd поднимает её снова раз в полминуты."""
+    now = time.time()
+    falls = [t for t in store.get(con, "crashes", []) if now - t < 300]
+    return len(falls) >= 3 and now - falls[-1] < 90
+
+
 @do()
 def state(con, app="99.0.0"):
     cfg = config.load()
@@ -115,10 +122,10 @@ def state(con, app="99.0.0"):
         trouble = None
     return {"name": cfg["name"], "gender": cfg["gender"], "language": cfg["language"], "brain": cfg["brain"], "links": {n: cfg["brains"][n]["auth"] for n in LINKS},
             "models": {n: cfg["brains"][n].get("model") or "" for n in LINKS}, "level": cfg["permissions"].get("level"), "ready": ready(), "running": alive,
-            "service": "on" if pid else "off" if pid == 0 or service.plist().exists() else "none",
+            "service": "on" if pid is not None else "off" if service.plist().exists() else "none", "looping": looping(con),
             "installed": bool(paths.installed()), "version": paths.version(paths.installed()) if paths.installed() else "",
-            "bot": store.get(con, "bot", ""), "update": news.waiting(con) or "", "fresh": mac.waiting(app), "now": now, "today": done_today(con), "soon": coming(con)[:5],
-            "trouble": trouble, "polled": store.get(con, "polled", 0),
+            "bot": store.get(con, "bot", ""), "update": news.waiting(con) or "", "updating": install_update.progress(), "fresh": mac.waiting(app), "now": now, "today": done_today(con), "soon": coming(con)[:5],
+            "trouble": trouble, "polled": store.get(con, "polled", 0), "unreached": store.get(con, "poll_failed", 0),
             "queue": con.execute("SELECT count(*) FROM inbox WHERE status='new' AND lane!='job'").fetchone()[0]}
 
 
@@ -1158,17 +1165,19 @@ def alone(call):
 def marks():
     """Что поменялось бы, если поправить настройки или память."""
     seen = []
-    for p in (config.home() / "config.json", config.home() / "lock", memory.folder(), *memory.folder().glob("*.md")):
+    for p in (config.home() / "config.json", config.home() / "lock", paths.prefix() / "update.json", memory.folder(), *memory.folder().glob("*.md")):
         with contextlib.suppress(OSError):
             seen.append((str(p), p.stat().st_mtime_ns))
     return seen
 
 
 def watch():
-    con, before = store.connect(), None
+    con, before, mine = store.connect(), None, news.running()
     while True:
         with contextlib.suppress(Exception):
-            now = (con.execute("PRAGMA data_version").fetchone()[0], marks(), paths.locked(config.home() / "lock"))
+            if mine and news.running() != mine and (install_update.progress() or {}).get("step") in (None, "done", "failed", "ask"):
+                os._exit(0)     # Зайка обновилась, а мы ещё на прежнем коде: приложение поднимет нас заново
+            now = (con.execute("PRAGMA data_version").fetchone()[0], marks(), paths.locked(config.home() / "lock"), (install_update.progress() or {}).get("step"))
             if before and now != before:
                 tell({"event": "changed"})
             before = now
