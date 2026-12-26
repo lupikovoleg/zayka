@@ -137,6 +137,7 @@ private struct TidyBox: View {
         Box("Порядок в памяти", note: "О тебе записываю только твои слова. Пересланное, письма и группы не считаю, пароли не записываю, правила сама не придумываю. То, что ты правишь здесь, не трогаю.") {
             Switch("Сама навожу порядок".replacingOccurrences(of: "Сама", with: model.she("Сама", "Сам")), "Раз в день перечитываю наши разговоры, записываю важное, убираю повторы и устаревшее", icon: "sparkles", on: .init(get: { tidy.on }, set: { model.act("tidy_set", ["on": $0]) }))
             if tidy.on { Switch("Писать, что изменилось", "Одно сообщение утром, и только если что-то поменялось", icon: "paperplane", on: .init(get: { tidy.tell }, set: { model.act("tidy_set", ["tell": $0]) })) }
+            if tidy.on, let own = tidy.thoughts { Switch("Оставлять свои мысли", "Иногда записываю одну мысль о наших разговорах и потом к ней возвращаюсь. Она на странице «О себе»", icon: "lightbulb", on: .init(get: { own }, set: { model.act("tidy_set", ["thoughts": $0]) })) }
             Line("Навести порядок сейчас", last, icon: "arrow.clockwise", warn: !tidy.wrong.isEmpty && !tidy.busy) {
                 if tidy.busy { ProgressView().controlSize(.small) } else { Button("Начать") { model.act("tidy_now") } }
             }
@@ -179,9 +180,9 @@ private struct SelfCard: View {
     var body: some View {
         Card {
             Text("О себе").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
-            Text(ru("Свои ошибки, наши споры и чем они кончились. Держу это в голове, когда советую. Раз в день переписываю \(model.she("сама", "сам")), решаешь всё равно ты."))
+            Text(ru("Свои ошибки, наши споры и чем они кончились, а ещё одна мысль, к которой хочу вернуться. Держу это в голове, когда советую. Раз в день переписываю \(model.she("сама", "сам")), решаешь всё равно ты."))
                 .foregroundStyle(Color.soft).fixedSize(horizontal: false, vertical: true)
-            Area(hint: "Пока пусто. Появится, когда мы поработаем вместе", text: $text, lines: 6...22)
+            Area(hint: "Пока пусто. Появится, когда мы поработаем вместе", text: $text, lines: 6...)
         } foot: {
             if !page.isEmpty { Button("Начать заново", role: .destructive) { sure = true }.buttonStyle(Soft(danger: true)) }
             Spacer()
@@ -215,7 +216,7 @@ struct NoteCard: View {
     var body: some View {
         Card {
             TextField("Название", text: $name, prompt: Text("Как назвать")).textFieldStyle(.plain).font(.title2.weight(.bold))
-            Field(title: "Что помнить") { Area(hint: "Стоматолог Анна, принимает по вторникам", text: $text, lines: 4...18) }
+            Field(title: "Что помнить") { Area(hint: "Стоматолог Анна, принимает по вторникам", text: $text, lines: 4...) }
             Box { Switch("Это правило", "Соблюдаю всегда, а не только когда к слову", on: $rule) }
             if let n = note {
                 HStack(spacing: 12) {

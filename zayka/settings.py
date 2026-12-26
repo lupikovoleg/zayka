@@ -83,6 +83,7 @@ TEXTS = {
     "on": ("Включить", "Turn on"), "off": ("Выключить", "Turn off"),
     "soon": ("\n\n<i>Подействует, как только закончу текущие дела.</i>", "\n\n<i>This takes effect as soon as I finish what I'm doing.</i>"),
     "sw_tidy": ("Навожу порядок в памяти сам{а|}", "Tidy my memory by myself"), "sw_tidy_tell": ("Пишу, что изменилось", "Tell what changed"),
+    "sw_thoughts": ("Оставляю себе свои мысли", "Keep thoughts of my own"),
     "sw_debts": ("Веду договорённости", "Keep track of promises"),
     "about_tidy": ("\n\nРаз в день перечитываю наши разговоры, записываю важное, убираю повторы и устаревшее.",
                    "\n\nOnce a day I reread our talks, write down what matters and remove what is repeated or outdated."),
@@ -204,7 +205,7 @@ def by_button(cfg, name):
     return cfg["modules"].get(name, {}).get("ready") or name in SIMPLE and (name != "images" or setup.offered(name, None))
 
 
-SWITCHES = {"memory": ("tidy", "tidy_tell"), "inbox": ("debts",)}       # что ещё можно выключить внутри умения. Нет в настройках: включено
+SWITCHES = {"memory": ("tidy", "tidy_tell", "thoughts"), "inbox": ("debts",)}       # что ещё можно выключить внутри умения. Нет в настройках: включено
 
 
 def switched(cfg, name, key):
@@ -220,7 +221,7 @@ def module_screen(cfg, name, more=""):
     elif not by_button(cfg, name):
         return f"{text}\n\n{t(cfg, 'terminal')}", back(cfg, "modules")
     extra = [[("✓ " if switched(cfg, name, k) else "") + t(cfg, f"sw_{k}"), f"s:switch:{name}-{k}"] for k in SWITCHES.get(name, ())
-             if on and (k != "tidy_tell" or switched(cfg, name, "tidy"))]
+             if on and (k not in ("tidy_tell", "thoughts") or switched(cfg, name, "tidy"))]
     return text + more, [*extra, [t(cfg, "off" if on else "on"), f"s:{'off' if on else 'on'}:{name}"], *back(cfg, "modules")]
 
 

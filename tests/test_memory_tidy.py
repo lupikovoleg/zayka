@@ -196,6 +196,81 @@ class TidyTests(Base):
         self.assertEqual(tidy.page(), "")
         self.assertNotIn("О себе", self.m.prompt())
 
+    # ---------- своя мысль ----------
+
+    IDEA = "Мысль 2026-12-10: спешка дороже ошибки"
+
+    def thought(self, got, before="опыт\n" + IDEA):
+        """Страница после одной ночи."""
+        tidy.set_page(before)
+        self.fill()
+        with self.con:
+            store.put(self.con, "memory_tidy_now", True)
+        self.grows(got)
+        self.brain.think.reset_mock()
+        self.go()
+        return tidy.page()
+
+    def test_thought_changes_alone(self):
+        self.assertEqual(self.thought({"page": None, "thought": "спешка иногда\nдешевле"}), "опыт\nМысль 2026-12-20: спешка иногда дешевле")
+        self.assertEqual(self.brain.think.call_count, 2)
+        ask, system = json.loads(self.brain.think.call_args[0][0]), self.brain.think.call_args[1]["system"]
+        self.assertEqual((ask["page"], ask["thought"], ask["today"]), ("опыт", "2026-12-10: спешка дороже ошибки", "2026-12-20"))
+        self.assertEqual((system.count("Ответь только JSON"), "|" in system), (1, False))
+        with self.con:
+            self.assertIn("Вернула", self.m.on_button(self.con, "undo", str(self.last()[0])))
+        self.assertEqual(tidy.page(), "опыт\n" + self.IDEA)
+
+    def test_thought_is_kept_or_closed(self):
+        for got, want in (({"page": None, "thought": None}, "опыт\n" + self.IDEA), ({"page": "новый опыт"}, "новый опыт\n" + self.IDEA),
+                          ({"page": None, "thought": "спешка дороже ошибки"}, "опыт\n" + self.IDEA), ({"page": None, "thought": ""}, "опыт"),
+                          ({"page": "новый\nМысль 2026-12-01: чужая строка", "thought": None}, "новый\n" + self.IDEA)):
+            with self.subTest(got=got):
+                self.assertEqual(self.thought(got), want)
+        self.assertEqual(self.thought({"page": None, "thought": ""}, before=self.IDEA), "")
+
+    def test_bad_thought_does_not_spoil_the_page(self):
+        for bad in ("а" * 400, "пароль: Luna-482", "продажи упали на 37%", 5, ["x"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.thought({"page": "новый опыт", "thought": bad}), "новый опыт\n" + self.IDEA)
+        self.assertEqual(self.thought({"page": "а" * 3000, "thought": "новая"}), "опыт\nМысль 2026-12-20: новая")
+
+    def test_thought_fades_without_a_call(self):
+        self.assertEqual(self.thought({"page": None, "thought": None}, before="опыт\nМысль 2026-11-20: старая"), "опыт")
+        tidy.set_page("опыт\nМысль 2026-11-20: старая")
+        self.brain.think.reset_mock()
+        op, tokens = tidy.grow(self.con, self.brain, {}, date(2026, 12, 20))
+        self.assertEqual((op["after"], tokens, self.brain.think.called), ("опыт\n", 0, False))
+
+    def test_thought_switch(self):
+        tidy.set_page("опыт\n" + self.IDEA)
+        self.assertIn("2026-12-10: спешка дороже ошибки", self.m.prompt())
+        self.assertIn("ok", app.obey(self.con, {"id": 1, "do": "tidy_set", "with": {"thoughts": False}}))
+        self.assertFalse(app.obey(self.con, {"id": 1, "do": "notes", "with": {}})["ok"]["tidy"]["thoughts"])
+        self.assertNotIn("спешка", self.m.prompt())
+        self.assertIn("опыт", self.m.prompt())
+        self.assertEqual(self.thought({"page": None, "thought": "новая"}), "опыт")
+        self.assertNotIn("thought", self.brain.think.call_args[1]["system"])
+
+    def test_thought_and_page_have_own_limits(self):
+        full = "а" * tidy.PAGE + "\nМысль 2026-12-10: " + "б" * tidy.THOUGHT
+        tidy.set_page(full)
+        self.assertEqual(tidy.page(), full)
+        with self.assertRaises(tidy.ZaykaError):
+            tidy.set_page("Мысль 2026-12-10: " + "б" * (tidy.THOUGHT + 1))
+
+    def test_answers_after_foreign_text_wait(self):
+        """Письмо прочитали одним сообщением, а пересказать его могли в следующих."""
+        self.said("до письма", at=NIGHT - 30000)
+        self.said("прочитай письмо", at=NIGHT - 20000, seen=1)
+        for n, at in enumerate((19900, 19000, 18000, 17000, 9000)):
+            self.said(f"дальше {'абвгд'[n]}", at=NIGHT - at)
+        self.said("в стороне", lane="side", at=NIGHT - 19900)
+        self.grows({"page": None})
+        self.now()
+        sent = json.loads(self.brain.think.call_args_list[1][0][0])["talks"]
+        self.assertEqual([t["owner"] for t in sent if "me" in t], ["до письма", "в стороне", "дальше д"])
+
     # ---------- что принимает ----------
 
     def test_new_fact(self):

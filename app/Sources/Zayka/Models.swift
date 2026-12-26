@@ -40,7 +40,7 @@ struct Note: Decodable, Identifiable, Equatable {
 /// Правка, которую Зайка сделала сама, и разбор целиком.
 struct Tidied: Decodable, Equatable { let how: String; let name: String; let about: String; let quote: String; let into: String }
 struct Pass: Decodable, Identifiable, Equatable { let id: Int; let at: Double; let undone: Bool; let ops: [Tidied] }
-struct Tidy: Decodable, Equatable { var on = true, tell = true, wrong = "", busy = false, passes: [Pass] = [] }
+struct Tidy: Decodable, Equatable { var on = true, tell = true, wrong = "", busy = false, passes: [Pass] = []; var thoughts: Bool? }
 struct Notes: Decodable, Equatable { var on = true; var tidy: Tidy?; var notes: [Note] = []; var gone: [Note] = []; var inherit: [String] = []; var me: String? }
 
 struct Fact: Decodable, Identifiable, Equatable { let id: Int; let text: String; let who: String; let at: Double }

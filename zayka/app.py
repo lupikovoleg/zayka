@@ -387,10 +387,10 @@ def tidy_now(con):
 
 
 @do()
-def tidy_set(con, on=None, tell=None):
+def tidy_set(con, on=None, tell=None, thoughts=None):
     with config.editing() as cfg:
         mine = cfg["modules"].setdefault("memory", {})
-        for key, value in (("tidy", on), ("tidy_tell", tell)):
+        for key, value in (("tidy", on), ("tidy_tell", tell), ("thoughts", thoughts)):
             if value is not None:
                 mine[key] = bool(value)
 

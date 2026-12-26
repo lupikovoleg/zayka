@@ -112,6 +112,7 @@ final class Voice {
     var edge: Bool { panel?.edge == true }
     func tap() { if Model.shared.state?.now.contains(where: \.waits) == true { Model.shared.openChat() } else { say() } }
     func drag() { panel?.follow() }
+    func spread(_ on: Bool) { withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .smooth(duration: 0.22)) { open = on } }
     func dropped() { panel?.settle() }
 
     // ---------- ход разговора ----------
@@ -267,7 +268,7 @@ final class Voice {
         go(nil)
     }
 
-    var long: Bool { answer.count > 80 || answer.contains("\n") }
+    var long: Bool { answer.count > 70 || answer.contains("\n") }
     private func fail(_ why: String) { answer = why; go(.failed) }
 
     #if DEBUG
@@ -278,6 +279,16 @@ final class Voice {
         case "hear": say(); Task { try? await Task.sleep(for: .seconds(2.5)); print("слышу:", text); self.say(); try? await Task.sleep(for: .seconds(1)); print("поняла:", text, step as Any) }
         case "rest": wake()
         case "open": wake(); open = true
+        case "hover": wake(); Task { for s in [1, 0, 1, 0] { try? await Task.sleep(for: .seconds(1)); spread(s == 1) }; try? await Task.sleep(for: .seconds(1)); pose(.done, t, ""); try? await Task.sleep(for: .seconds(1)); go(nil) }
+        case "talk":        // весь разговор по шагам, как голосом
+            wake()
+            Task {
+                func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+                await wait(0.6); spread(true); await wait(0.6); pose(.warm, "", ""); await wait(0.4); pose(.listen, "", ""); await wait(0.4)
+                for n in [1, 3, 5, 6] { text = t.split(separator: " ").prefix(n).joined(separator: " "); await wait(0.25) }
+                text = t + " и спросить про договор на следующий год"; await wait(0.4); ending = 0.5; await wait(0.4); ending = nil
+                go(.finishing); await wait(0.4); left = 2; go(.heard); await wait(0.5); go(.work); await wait(0.5); answer = "Напомню завтра в 10:00"; go(.done); await wait(0.6); go(nil)
+            }
         case "ending": pose(.listen, t, ""); ending = 0.6
         case "long": pose(.done, t, "Из 22 писем важных три. Ира ждёт договор до вечера, банк просит справку, Анна перенесла встречу на 11:00.")
         default:
@@ -318,6 +329,8 @@ final class Voice {
 
 final class Panel: NSPanel {
     static let air: CGFloat = 32        // место под тень
+    private let box = Canvas()
+    static let top = VoiceView.high / 2 + air        // от середины кружка до верха окна: вниз плашка растёт, вверх нет
     var home = CGRect.zero
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -327,12 +340,12 @@ final class Panel: NSPanel {
         isFloatingPanel = true; level = .statusBar; hidesOnDeactivate = false; becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false; backgroundColor = .clear; hasShadow = false; animationBehavior = .none
-        let box = NSView(); view.autoresizingMask = [.width, .height]; view.frame = box.bounds; box.addSubview(view)   // размер окна задаём мы, не содержимое
+        view.autoresizingMask = []; box.addSubview(view)
         contentView = box
         title = "Зайка поверх экрана"
     }
 
-    var edge = false        // у края экрана, где его оставили; иначе снизу посередине
+    var edge = false { didSet { box.lay() } }       // у края экрана, где его оставили; иначе снизу посередине
     private var grab: (mouse: CGPoint, frame: CGRect)?
     private var saved: UserDefaults { .standard }
 
@@ -342,12 +355,12 @@ final class Panel: NSPanel {
     }
 
     func place(_ s: CGSize) {
-        let w = s.width.rounded(.up), h = s.height.rounded(.up)
+        let w = (s.width / 2).rounded(.up) * 2, h = (s.height / 2).rounded(.up) * 2       // чётные: середина не гуляет на полточки
         guard edge else { return setFrame(CGRect(x: (home.midX - w / 2).rounded(), y: home.minY + 24 - Panel.air, width: w, height: h), display: true) }
         guard grab == nil else { return }
         let r = room, part = saved.object(forKey: "widget.height") as? Double ?? 0.33
         let x = saved.string(forKey: "widget.side") == "left" ? r.minX + 12 - Panel.air : r.maxX - 12 + Panel.air - w
-        let y = min(max(r.minY + r.height * part - h / 2, r.minY + 8 - Panel.air), r.maxY - 8 + Panel.air - h)
+        let y = min(max(r.minY + r.height * part + Panel.top - h, r.minY + 8 - Panel.air), r.maxY - 8 + Panel.air - h)
         setFrame(CGRect(x: x.rounded(), y: y.rounded(), width: w, height: h), display: true)
     }
     func replace() { place(frame.size) }
@@ -366,192 +379,93 @@ final class Panel: NSPanel {
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(m, $0.frame, false) }) else { return replace() }
         let r = screen.visibleFrame
         saved.set(screen.localizedName, forKey: "widget.screen"); saved.set(m.x < r.midX ? "left" : "right", forKey: "widget.side")
-        saved.set(min(max((frame.midY - r.minY) / r.height, 0.04), 0.96), forKey: "widget.height")
-        Voice.shared.side = m.x < r.midX
+        saved.set(min(max((frame.maxY - Panel.top - r.minY) / r.height, 0.04), 0.96), forKey: "widget.height")
+        Voice.shared.side = m.x < r.midX; box.lay()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.2; replace() }
     }
 }
 
-/// Ширина по словам, но не больше заданной: дальше строка переносится.
-struct Upto: Layout {
-    let width: CGFloat
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let v = subviews.first else { return .zero }
-        let own = v.sizeThatFits(.unspecified)
-        return own.width <= width ? own : v.sizeThatFits(.init(width: width, height: nil))
-    }
-    func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: b.origin, proposal: .init(width: b.width, height: b.height))
+/// Содержимое лежит на холсте постоянного размера, прижатом к тому же краю, что и окно, а окно только открывает его часть. Иначе окно
+/// меняло бы размер посреди анимации, и лицо прыгало бы вбок.
+private final class Canvas: NSView {
+    static let size = CGSize(width: 640, height: 480)
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); lay() }
+    override func didAddSubview(_ v: NSView) { lay() }
+    func lay() {
+        let s = Canvas.size, edge = (window as? Panel)?.edge == true
+        subviews.first?.frame = CGRect(x: !edge ? (bounds.width - s.width) / 2 : Voice.shared.side ? 0 : bounds.width - s.width, y: edge ? bounds.height - s.height : 0, width: s.width, height: s.height)
     }
 }
 
+/// Одна плашка на всё: кружок в покое, кнопки под курсором и весь разговор. Лицо стоит на месте, а размер между шагами не меняется:
+/// растёт она только под длинный ответ и под текст, который набирают.
 struct VoiceView: View {
     @Environment(Voice.self) private var voice
     @Environment(Model.self) private var model
     @FocusState private var typing: Bool
+    @State private var later: Task<Void, Never>?
+    static let wide: CGFloat = 360, high: CGFloat = 44
 
     var body: some View {
-        Group { if voice.step == nil { Rest() } else { pill } }.padding(Panel.air).fixedSize()
+        plate.padding(Panel.air).fixedSize()
             .onGeometryChange(for: CGSize.self) { $0.size } action: { voice.fit($0) }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: !voice.widget ? .bottom : voice.side ? .leading : .trailing)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: !voice.widget ? .bottom : voice.side ? .topLeading : .topTrailing)
             .dropDestination(for: URL.self) { urls, _ in
                 guard let u = urls.first(where: { ["http", "https"].contains($0.scheme?.lowercased()) }) else { return false }
                 voice.take(u); return true
             }
     }
 
+    private var first: Bool { !voice.widget || voice.side }       // лицо слева; у правого края экрана справа, там же, где кружок
     private var tall: Bool { voice.step == .done && voice.long }
+    private var waits: Bool { model.state?.now.contains(where: \.waits) == true }
+    private var busy: Bool { model.state?.now.isEmpty == false }
 
-    private var pill: some View {
-        HStack(alignment: tall ? .top : .center, spacing: 10) {
-            face
-            content
+    private var plate: some View {
+        HStack(alignment: tall ? .top : .center, spacing: 0) {
+            if first { face; inside } else { inside; face }
         }
-        .padding(.leading, 7).padding(.trailing, 11).padding(.vertical, 7).frame(minHeight: 54)
-        .glassEffect(.regular, in: .rect(cornerRadius: 27))
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
-        .onHover { voice.hover = $0 }
-        .accessibilityElement(children: .contain)
+        .padding(4).frame(minHeight: Self.high)
+        .glassEffect(.regular, in: .rect(cornerRadius: Self.high / 2))
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 4).opacity(voice.step != nil || voice.open || busy ? 1 : 0.82)
+        .onHover { over in
+            voice.hover = over
+            later?.cancel()
+            later = Task {
+                try? await Task.sleep(for: .milliseconds(over ? 250 : 500))
+                if !Task.isCancelled, voice.step == nil { voice.spread(over) }
+            }
+        }
+        .contextMenu { if voice.step == nil { menu } }.accessibilityElement(children: .contain).accessibilityLabel("Зайка")
+    }
+
+    @ViewBuilder private var inside: some View {
+        if voice.step != nil {
+            HStack(alignment: tall ? .top : .center, spacing: 10) { content }
+                .padding(.leading, first ? 10 : 12).padding(.trailing, first ? 6 : 10).frame(width: Self.wide - 44).transition(Self.swap)
+        } else if voice.open {
+            // Кнопки проступают, когда плашка уже начала расти: раньше они выглядывали бы из-за лица.
+            HStack(spacing: 6) { buttons }.padding(first ? .leading : .trailing, 6)
+                .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.15).delay(0.08)), removal: .opacity.animation(.easeOut(duration: 0.1))))
+        }
     }
 
     private var face: some View {
         let (pose, ring): (Pose, Color?) = switch voice.step {
         case .listen, .warm: (.listen, .brand); case .miss: (.listen, nil); case .edit, .mic, .failed, .offline, .asleep: (.down, nil)
-        case .work, .busy, .fetch, .finishing: (.think, nil); case .done: (.happy, nil); case .yes: (.side, .orange); case .setup: (.happy, nil); default: (.base, nil)
+        case .work, .busy, .fetch, .finishing: (.think, nil); case .done, .setup: (.happy, nil); case .yes: (.side, .orange)
+        case nil: (busy ? .think : .base, waits ? .orange : nil); default: (.base, nil)
         }
-        let spins = [.work, .busy, .fetch, .finishing].contains(voice.step)
-        return Face(size: spins || ring != nil ? 32 : 40, pose: pose).frame(width: 40, height: 40)
-            .overlay { if let ring { Circle().strokeBorder(ring, lineWidth: 2.5) } else if spins { Spin() } }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch voice.step {
-        case .listen:
-            VStack(alignment: .leading, spacing: 5) {
-                words(voice.text.isEmpty ? voice.quiet ? "Пока не слышу тебя" : "Говори" : tail, width: 170)
-                if let part = voice.ending { HStack(spacing: 7) { Drain(part: part); Text("Это всё?").font(.subheadline).opacity(0.72).fixedSize() } }
-            }
-            Wave(levels: voice.levels.suffix(7))
-            main("Готово") { voice.say() }
-            round("Отменить", "xmark") { voice.close() }
-        case .warm: words("Включаю микрофон", width: 190); round("Отменить", "xmark") { voice.close() }
-        case .finishing: words("Дописываю", voice.text.isEmpty ? "" : tail, width: 220); round("Отменить", "xmark") { voice.close() }
-        case .ask:
-            @Bindable var voice = voice
-            VStack(alignment: .leading, spacing: 5) {
-                if let l = voice.link { Label(l.host() ?? l.absoluteString, systemImage: "link").font(.subheadline).lineLimit(1).opacity(0.72) }
-                TextField(voice.link == nil ? "Спроси или вставь ссылку" : "Что с ней сделать?", text: $voice.text, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5).frame(width: 200).focused($typing)
-                    .onSubmit { voice.send() }.onExitCommand { voice.close() }.onAppear { typing = true }
-            }
-            if voice.link != nil && voice.text.isEmpty { main("Коротко о главном") { voice.send() } } else { round("Отправить", "arrow.up", main: true) { voice.send() } }
-            round("Закрыть", "xmark") { voice.close() }
-        case .fetch:
-            words("Готовлю распознавание речи", "Нужно один раз скачать", width: 220); round("Закрыть", "xmark") { voice.close() }
-        case .heard:
-            VStack(alignment: .leading, spacing: 5) {
-                Button { voice.edit() } label: { words(voice.text, width: 200) }.buttonStyle(.plain).accessibilityHint("Исправить")
-                HStack(spacing: 7) {
-                    Drain(part: voice.left / 3)
-                    Text(voice.hover ? "Подожду" : "Отправлю через \(Int(voice.left.rounded(.up))) с").font(.subheadline).opacity(0.72).fixedSize()
-                }
-            }
-            round("Изменить", "pencil") { voice.edit() }
-            round("Отправить сейчас", "arrow.up", main: true) { voice.send() }
-            round("Отменить", "xmark") { voice.close() }
-        case .edit:
-            @Bindable var voice = voice
-            TextField("Что сделать?", text: $voice.text, axis: .vertical).textFieldStyle(.plain).lineLimit(1...4).frame(width: 200).focused($typing)
-                .onSubmit { voice.send() }.onExitCommand { voice.close() }.onAppear { typing = true }
-            round("Отправить", "arrow.up", main: true) { voice.send() }; round("Отменить", "xmark") { voice.close() }
-        case .work:
-            words("Делаю", "Можешь заниматься своим", width: 190)
-            round("Остановить всё, что делаю", "stop.fill") { model.act("stop"); voice.close() }
-            round("Свернуть", "minus") { voice.close() }
-        case .busy:
-            words("Заканчиваю другое дело", "Твоя просьба следующая", width: 200); round("Свернуть", "minus") { voice.close() }
-        case .yes:
-            words("Нужно твоё разрешение", "Вопрос уже в Telegram", width: 180); main("Открыть чат") { model.openChat(); voice.close() }; round("Свернуть", "minus") { voice.close() }
-        case .done:
-            if voice.long {
-                Upto(width: 340) { Text(ru(voice.answer)).lineLimit(6).lineSpacing(2).fixedSize(horizontal: false, vertical: true) }.padding(.vertical, 9)
-                VStack(alignment: .trailing, spacing: 8) { round("Закрыть", "xmark") { voice.close() }; round("Открыть чат", "bubble.left.fill") { model.openChat(); voice.close() } }.padding(.top, 6)
-            } else { words(voice.answer.isEmpty ? "Готово" : voice.answer, width: 260); round("Закрыть", "xmark") { voice.close() } }
-        case .miss:
-            words(model.she("Не расслышала", "Не расслышал"), width: 130)
-            Button("Написать") { voice.edit() }.buttonStyle(Pill()); main("Повторить") { voice.say() }
-        case .mic:
-            words("Не слышу тебя", "Микрофон для меня выключен", width: 190)
-            main("Включить") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!); voice.close() }
-        case .setup:
-            words("Сначала познакомимся", "Это пара минут", width: 190); main("Начать") { voice.close(); NSApp.activate(); (NSApp.delegate as? Delegate)?.openMain?() }
-        case .offline:
-            words("Нет интернета", model.she("Просьбу сохранила", "Просьбу сохранил"), width: 190); round("Закрыть", "xmark") { voice.close() }
-        case .asleep:
-            words("Сейчас я не работаю", model.she("Просьбу сохранила", "Просьбу сохранил"), width: 180); main("Запустить") { model.act("serve", ["act": "start"]); voice.close() }
-        case .failed:
-            words("Не получилось", voice.answer, width: 260); round("Закрыть", "xmark") { voice.close() }
-        case nil: EmptyView()
-        }
-    }
-
-    /// Пока говоришь, видны последние слова.
-    private var tail: String { voice.text.count <= 64 ? voice.text : "…" + voice.text.suffix(62).drop { $0 != " " }.dropFirst() }
-
-    private func words(_ a: String, _ b: String = "", width: CGFloat) -> some View {
-        Upto(width: width) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(ru(a)).fontWeight(.semibold).lineLimit(3)
-                if !b.isEmpty { Text(ru(b)).font(.subheadline).opacity(0.72).lineLimit(3) }
-            }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    private func main(_ t: String, _ act: @escaping () -> Void) -> some View { Button(t, action: act).buttonStyle(Pill(main: true)) }
-    private func round(_ t: String, _ icon: String, main: Bool = false, _ act: @escaping () -> Void) -> some View {
-        Button(action: act) { Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(main ? .white : .primary).frame(width: 26, height: 26).background(main ? AnyShapeStyle(Color.deep) : AnyShapeStyle(.quaternary.opacity(0.7)), in: .circle).contentShape(.circle) }
-            .buttonStyle(.plain).help(t).accessibilityLabel(t)
-    }
-}
-
-/// Полоска, которая тает: сколько осталось до следующего шага.
-private struct Drain: View {
-    let part: Double
-    var body: some View {
-        Capsule().fill(.secondary.opacity(0.25)).frame(width: 56, height: 3).overlay(alignment: .leading) { Capsule().fill(Color.brand).frame(width: 56 * min(max(part, 0), 1), height: 3) }.accessibilityHidden(true)
-    }
-}
-
-/// Виджет в покое: кружок с лицом у края экрана. Под курсором раскрывается внутрь экрана.
-private struct Rest: View {
-    @Environment(Voice.self) private var voice
-    @Environment(Model.self) private var model
-    @State private var later: Task<Void, Never>?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if voice.side { face; if voice.open { buttons } } else { if voice.open { buttons }; face }
-        }
-        .padding(4).frame(height: 44).glassEffect(.regular.interactive(), in: .capsule)
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4).opacity(voice.open || busy ? 1 : 0.82)
-        .onHover { over in
-            later?.cancel()
-            later = Task {
-                try? await Task.sleep(for: .milliseconds(over ? 250 : 500))
-                if !Task.isCancelled { withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .smooth(duration: 0.22)) { voice.open = over } }
-            }
-        }
-        .contextMenu { menu }.accessibilityElement(children: .contain).accessibilityLabel("Зайка")
-    }
-
-    private var waits: Bool { model.state?.now.contains(where: \.waits) == true }
-    private var busy: Bool { model.state?.now.isEmpty == false }
-    private var face: some View {
-        Face(size: busy ? 29 : 36, pose: busy ? .think : .base).frame(width: 36, height: 36)
-            .overlay { if waits { Circle().strokeBorder(.orange, lineWidth: 2.5) } else if busy { Spin() } }
-            .contentShape(.circle).onTapGesture { voice.tap() }
+        let spins = voice.step == nil ? busy : [.work, .busy, .fetch, .finishing].contains(voice.step)
+        return Face(size: 36, pose: pose)
+            .overlay { Group { if let ring { Circle().strokeBorder(ring, lineWidth: 2.5) } else if spins { Spin() } }.padding(-3) }      // кольцо в поле вокруг: само лицо не меняет размера
+            .geometryGroup()        // иначе картинка внутри кружка едет со своей скоростью и на миг съезжает вбок
+            .contentShape(.circle).onTapGesture { if voice.step == nil { voice.tap() } }
             .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global).onChanged { _ in voice.drag() }.onEnded { _ in voice.dropped() })
-            .help(waits ? "Нужно твоё разрешение, вопрос в Telegram" : "Нажми и говори, потяни, чтобы переставить")
+            .help(voice.step != nil ? "" : waits ? "Нужно твоё разрешение, вопрос в Telegram" : "Нажми и говори, потяни, чтобы переставить")
             .accessibilityLabel(waits ? "Нужно разрешение, открыть чат" : "Сказать").accessibilityAddTraits(.isButton)
     }
+
     @ViewBuilder private var buttons: some View {
         Button("Сказать") { voice.say() }.buttonStyle(Pill(main: true))
         Button("Написать") { voice.write() }.buttonStyle(Pill())
@@ -564,6 +478,87 @@ private struct Rest: View {
         Divider()
         Button("Скрыть на час") { voice.snooze() }
         Button("Выключить виджет") { voice.setWidget(false) }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch voice.step {
+        // Пока говорят и сразу после, слова стоят на одном месте: справа от них всегда одинаковое поле под кнопки.
+        case .warm, .listen, .finishing, .heard:
+            Group {
+                if voice.step == .heard { Button { voice.edit() } label: { words(voice.text) }.buttonStyle(.plain).accessibilityHint("Исправить").transition(Self.swap) } else { words(live) }
+            }
+            HStack(spacing: 8) {
+                if voice.step == .listen { Wave(levels: voice.levels.suffix(7)); round("Готово", "checkmark", main: true, ring: voice.ending) { voice.say() } }
+                if voice.step == .heard {
+                    round("Изменить", "pencil") { voice.edit() }
+                    round(voice.hover ? "Подожду, пока ты здесь" : "Отправить сейчас", "arrow.up", main: true, ring: voice.left / 3) { voice.send() }
+                }
+                round("Отменить", "xmark") { voice.close() }
+            }.frame(width: 100, alignment: .trailing)
+        case .ask:
+            @Bindable var voice = voice
+            VStack(alignment: .leading, spacing: 3) {
+                if let l = voice.link { Label(l.host() ?? l.absoluteString, systemImage: "link").font(.subheadline).lineLimit(1).opacity(0.72) }
+                TextField(voice.link == nil ? "Спроси или вставь ссылку" : "Что с ней сделать?", text: $voice.text, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5).focused($typing)
+                    .onSubmit { voice.send() }.onExitCommand { voice.close() }.onAppear { typing = true }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 2)
+            if voice.link != nil && voice.text.isEmpty { act("Главное") { voice.send() } } else { round("Отправить", "arrow.up", main: true) { voice.send() } }
+            round("Закрыть", "xmark") { voice.close() }
+        case .edit:
+            @Bindable var voice = voice
+            TextField("Что сделать?", text: $voice.text, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5).focused($typing).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 2)
+                .onSubmit { voice.send() }.onExitCommand { voice.close() }.onAppear { typing = true }
+            round("Отправить", "arrow.up", main: true) { voice.send() }; round("Отменить", "xmark") { voice.close() }
+        case .fetch: words("Готовлю распознавание речи", "Нужно один раз скачать"); round("Закрыть", "xmark") { voice.close() }
+        case .work:
+            words("Делаю", "Можешь заниматься своим")
+            round("Остановить всё, что делаю", "stop.fill") { model.act("stop"); voice.close() }
+            round("Свернуть", "minus") { voice.close() }
+        case .busy: words("Заканчиваю другое дело", "Твоя просьба следующая"); round("Свернуть", "minus") { voice.close() }
+        case .yes: words("Нужно разрешение", "Вопрос уже в Telegram"); act("Открыть чат") { model.openChat(); voice.close() }; round("Свернуть", "minus") { voice.close() }
+        case .done:
+            if voice.long {
+                Text(ru(voice.answer)).lineLimit(8).lineSpacing(2).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 9)
+                VStack(spacing: 8) { round("Закрыть", "xmark") { voice.close() }; round("Открыть чат", "bubble.left.fill") { model.openChat(); voice.close() } }.padding(.vertical, 5)
+            } else { words(voice.answer.isEmpty ? "Готово" : voice.answer); round("Закрыть", "xmark") { voice.close() } }
+        case .miss: words(model.she("Не расслышала", "Не расслышал")); Button("Написать") { voice.edit() }.buttonStyle(Pill()); act("Ещё раз") { voice.say() }
+        case .mic:
+            words("Не слышу тебя", "Микрофон выключен")
+            act("Включить") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!); voice.close() }; round("Закрыть", "xmark") { voice.close() }
+        case .setup:
+            words("Сначала познакомимся", "Это пара минут"); act("Начать") { voice.close(); NSApp.activate(); (NSApp.delegate as? Delegate)?.openMain?() }; round("Закрыть", "xmark") { voice.close() }
+        case .offline: words("Нет интернета", model.she("Просьбу сохранила", "Просьбу сохранил")); round("Закрыть", "xmark") { voice.close() }
+        case .asleep:
+            words("Сейчас я не работаю", model.she("Просьбу сохранила", "Просьбу сохранил")); act("Запустить") { model.act("serve", ["act": "start"]); voice.close() }
+            round("Закрыть", "xmark") { voice.close() }
+        case .failed: words("Не получилось", voice.answer, lines: 3); round("Закрыть", "xmark") { voice.close() }
+        case nil: EmptyView()
+        }
+    }
+
+    /// Пока говоришь, видны последние слова.
+    private var live: String {
+        if voice.step == .warm { return "Включаю микрофон" }
+        if voice.text.isEmpty { return voice.step == .finishing ? "Дописываю" : voice.quiet ? "Пока не слышу тебя" : "Говори" }
+        return voice.text.count <= 46 ? voice.text : "…" + voice.text.suffix(44).drop { $0 != " " }.dropFirst()
+    }
+
+    /// Прежние слова сначала гаснут, потом проступают новые: иначе они накладываются.
+    private static let swap = AnyTransition.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.14).delay(0.1)), removal: .opacity.animation(.easeOut(duration: 0.1)))
+
+    /// Две строки, не больше: столько помещается, не меняя высоты.
+    private func words(_ a: String, _ b: String = "", lines: Int = 1) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(ru(a)).fontWeight(.semibold).lineLimit(b.isEmpty ? 2 : 1)
+            if !b.isEmpty { Text(ru(b)).font(.subheadline).opacity(0.72).lineLimit(lines) }
+        }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).transition(Self.swap)
+    }
+    private func act(_ t: String, _ act: @escaping () -> Void) -> some View { Button(t, action: act).buttonStyle(Pill(main: true)).fixedSize() }
+    /// ring: сколько осталось до того, как кнопка нажмётся сама.
+    private func round(_ t: String, _ icon: String, main: Bool = false, ring: Double? = nil, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) { Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(main ? .white : .primary).frame(width: 26, height: 26).background(main ? AnyShapeStyle(Color.deep) : AnyShapeStyle(.quaternary.opacity(0.7)), in: .circle).contentShape(.circle) }
+            .overlay { if let ring { Circle().trim(from: 0, to: min(max(ring, 0), 1)).stroke(Color.brand, style: .init(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)).padding(-3).animation(.linear(duration: 0.1), value: ring) } }
+            .buttonStyle(.plain).help(t).accessibilityLabel(t).transition(Self.swap)
     }
 }
 

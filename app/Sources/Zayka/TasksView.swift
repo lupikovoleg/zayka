@@ -147,7 +147,7 @@ struct TasksView: View {
 struct Area: View {
     let hint: String
     @Binding var text: String
-    var lines = 3...12
+    var lines = 3...        // сверху не ограничено: у поля нет своей прокрутки, листается вся карточка
     var body: some View {
         TextField(hint, text: $text, axis: .vertical).textFieldStyle(.plain).lineLimit(lines).padding(10)
             .background(Color.card, in: .rect(cornerRadius: 12, style: .continuous))
