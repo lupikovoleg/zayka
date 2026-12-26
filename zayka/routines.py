@@ -13,6 +13,7 @@ from . import config, permissions, persona, store
 LANE = "routine"
 MAX = 30                # столько дел
 GAP = 15 * 60           # чаще нельзя: каждый запуск тратит подписку
+KEEP = 30 * 86_400      # столько удалённое дело можно вернуть
 FAILS = 3               # столько неудач подряд, и дело ждёт владельца
 QUIET = ("ТИХО", "SILENT")
 DAYS = {d: str(n) for n, d in enumerate("sun mon tue wed thu fri sat".split())}
@@ -127,10 +128,10 @@ def quiet(text):
     return re.sub(r"[^\w]", "", text).upper() in QUIET
 
 
-def finished(con, cfg, ext, ok):
+def finished(con, cfg, ext, ok, why=""):
     """Итог запуска. Несколько неудач подряд: больше не повторяем впустую и говорим об этом."""
     rid = number(ext)
-    con.execute("UPDATE routines SET fails=CASE WHEN ? THEN 0 ELSE fails+1 END WHERE id=?", (ok, rid))
+    con.execute("UPDATE routines SET fails=CASE WHEN ? THEN 0 ELSE fails+1 END, why=? WHERE id=?", (ok, "" if ok else why[:300], rid))
     row = con.execute("SELECT text FROM routines WHERE id=? AND state='on' AND fails>=?", (rid, FAILS)).fetchone()
     if row:
         con.execute("UPDATE routines SET state='paused' WHERE id=?", (rid,))
@@ -145,7 +146,16 @@ def resume(con, rid):
 
 
 def remove(con, rid):
-    return con.execute("UPDATE routines SET state='off' WHERE id=? AND state!='off'", (rid,)).rowcount
+    return con.execute("UPDATE routines SET state='off', gone=? WHERE id=? AND state!='off'", (time.time(), rid)).rowcount
+
+
+def restore(con, rid):
+    """Удалённое возвращается, а разовое, чей срок прошёл, ждёт на паузе нового времени."""
+    row = con.execute("SELECT rule FROM routines WHERE id=? AND gone>?", (rid, time.time() - KEEP)).fetchone()
+    if not row:
+        return 0
+    due = after(row[0], time.time())
+    return con.execute("UPDATE routines SET state=?, gone=NULL, fails=0, next=coalesce(?,next) WHERE id=?", ("on" if due else "paused", due, rid)).rowcount
 
 
 def press(con, cfg, arg):

@@ -286,14 +286,12 @@ def link(name, to):
 
 def enable(name, on):
     """True, False или None: забыть совсем."""
-    cfg = config.load()
-    rest = [n for n in cfg["extensions"] if n != name]
-    if on is None:
-        cfg["modules"].pop(name, None)
-    else:
-        rest.append(name)
-        cfg["modules"].setdefault(name, {})["enabled"] = on
-    config.save({**cfg, "extensions": rest})
+    with config.editing() as cfg:
+        cfg["extensions"] = [n for n in cfg["extensions"] if n != name] + [name] * (on is not None)
+        if on is None:
+            cfg["modules"].pop(name, None)
+        else:
+            cfg["modules"].setdefault(name, {})["enabled"] = on
 
 
 def enabled(name):

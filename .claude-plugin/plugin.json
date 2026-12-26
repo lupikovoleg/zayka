@@ -1,7 +1,7 @@
 {
   "name": "zayka",
   "displayName": "Зайка",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Личный помощник в Telegram для macOS: установка, проверка и обновление",
   "author": { "name": "Zayka" },
   "homepage": "https://github.com/lupikovoleg/zayka",

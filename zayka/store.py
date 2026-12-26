@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS voices(ext_id TEXT PRIMARY KEY, file_id TEXT, source 
 CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, due REAL, text TEXT);
 CREATE TABLE IF NOT EXISTS routines(id INTEGER PRIMARY KEY, rule TEXT, words TEXT, text TEXT, state TEXT DEFAULT 'on',
   next REAL, last REAL, fails INTEGER DEFAULT 0, made REAL);
+CREATE TABLE IF NOT EXISTS spend(day TEXT, what TEXT, brain TEXT, link TEXT, model TEXT, runs INTEGER DEFAULT 0, failed INTEGER DEFAULT 0,
+  input INTEGER DEFAULT 0, cache_write INTEGER DEFAULT 0, cache_read INTEGER DEFAULT 0, output INTEGER DEFAULT 0, usd REAL,
+  PRIMARY KEY(day,what,brain,link,model));
 """
 # inbox.status: files (вложения ещё скачиваются) -> new -> running -> done | failed; running после перезапуска -> unsure
 # (сам не повторяется). Ход жив, пока есть строка running с его turn.
@@ -32,6 +35,10 @@ COLUMNS = {"lane": "TEXT DEFAULT 'main'", "turn": "TEXT", "title": "TEXT", "dir"
            "mixed": "INTEGER DEFAULT 0", "seen": "INTEGER DEFAULT 0"}
 
 
+# name: название от владельца; gone: когда удалил, вернуть можно KEEP дней; why: почему не вышло в последний раз
+ROUTINES = {"name": "TEXT DEFAULT ''", "gone": "REAL", "why": "TEXT DEFAULT ''"}
+
+
 def connect(extra=""):
     config.home().mkdir(parents=True, exist_ok=True, mode=0o700)
     con = sqlite3.connect(config.home() / "zayka.db", timeout=30)
@@ -39,14 +46,14 @@ def connect(extra=""):
     if missing(con):
         con.execute("BEGIN IMMEDIATE")      # рядом базу может обновлять другой процесс, поэтому смотрим ещё раз
         with con:
-            for name in missing(con):
-                con.execute(f"ALTER TABLE inbox ADD COLUMN {name} {COLUMNS[name]}")
+            for table, name, kind in missing(con):
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
     return con
 
 
 def missing(con):
-    have = {row[1] for row in con.execute("PRAGMA table_info(inbox)")}
-    return [name for name in COLUMNS if name not in have]
+    return [(table, name, kind) for table, columns in (("inbox", COLUMNS), ("routines", ROUTINES))
+            for have in [{row[1] for row in con.execute(f"PRAGMA table_info({table})")}] for name, kind in columns.items() if name not in have]
 
 
 def alive(con, turn):
@@ -63,6 +70,19 @@ def mark_seen(con, turn):
 def seen(con, turn):
     row = con.execute("SELECT seen, lane FROM inbox WHERE turn=?", (turn,)).fetchone()
     return bool(row and (row[0] or row[1] == "main" and get(con, "seen_in") == [get(con, "epoch")]))
+
+
+def mark_web(con, turn):
+    """В ход попало что-то из интернета, загрузок или подключённого сервиса. Отметка слабее seen: важна только режиму без вопросов, лишних кнопок и
+    проверок адресов не добавляет. В основном разговоре держится до /new."""
+    row = turn and con.execute("SELECT lane FROM inbox WHERE turn=?", (turn,)).fetchone()
+    if row and not web(con, turn):
+        put(con, "web_in", [get(con, "epoch")]) if row[0] == "main" else put(con, "web_turns", [*get(con, "web_turns", []), turn][-50:])
+
+
+def web(con, turn):
+    row = con.execute("SELECT lane FROM inbox WHERE turn=?", (turn,)).fetchone()
+    return bool(row and (row[0] == "main" and get(con, "web_in") == [get(con, "epoch")] or turn in get(con, "web_turns", [])))
 
 
 def get(con, k, default=None):

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 from importlib.util import find_spec
@@ -158,7 +158,7 @@ class MailFiles(FilesBase):
 
     def run_cmd(self, msg, *argv, **box):
         box, out = FakeBox(msg if isinstance(msg, bytes) else msg.as_bytes(), **box), io.StringIO()
-        with mock.patch.object(accounts, "load", return_value={}), mock.patch.object(accounts.time, "sleep"), \
+        with mock.patch.object(accounts, "load", return_value={}), mock.patch.object(accounts, "mailboxes", return_value=[]), mock.patch.object(accounts.time, "sleep"), \
                 mock.patch.object(accounts, "mail_connect", return_value=box), contextlib.redirect_stdout(out):
             accounts.main(list(argv))
         return box.log, out.getvalue()
@@ -342,6 +342,37 @@ class TelegramFiles(FilesBase):
         client = FakeClient([message(1, "я" * 3000)])
         self.assertLess(len(self.run_cmd(client, "tg-read", "Аня")), 1800)
         self.assertIn("я" * 3000, self.run_cmd(client, "tg-read", "Аня", "--full"))
+
+    def test_hours_show_who_was_answered(self):
+        now = datetime.now(timezone.utc)
+
+        def said(i, text, ago, sender, **k):
+            m = message(i, text, **k)
+            m.date, m.sender = now - timedelta(hours=ago), sender
+            return m
+        bot, anna = Namespace(id=7, title="Заявки", bot=True), Namespace(id=1, title="Анна", bot=False)
+        button = Namespace(rows=[Namespace(buttons=[Namespace(text="Взять в работу")])])
+        liked = Namespace(results=[Namespace(reaction=Namespace(emoticon="👍"), count=2)])
+        chat = [said(14, "Позвоню", 1, anna, reply_to=Namespace(reply_to_msg_id=12)),
+                said(13, "Пётр ждёт расчёт", 2, bot, reply_markup=button, reactions=liked),
+                said(12, "Иван просит цену, пароль: qwerty77", 3, bot), said(11, "Старое", 80, anna)]
+        out = self.run_cmd(FakeClient(chat), "tg-read", "Аня", "--hours", "72")
+        rows = [r for r in out.splitlines() if r.startswith("#")]
+        self.assertEqual([r.split()[0] for r in rows], ["#12", "#13", "#14"])
+        self.assertIn("Заявки [бот]: Иван просит цену", rows[0])
+        self.assertIn("(реакции: 👍 2; кнопки: Взять в работу)", rows[1])
+        self.assertIn("Анна (ответ на #12): Позвоню", rows[2])
+        self.assertNotIn("qwerty77", out)
+        self.assertNotIn("не весь", out)
+        with mock.patch.object(accounts, "READ_SIZE", 120):
+            out = self.run_cmd(FakeClient(chat), "tg-read", "Аня", "--hours", "72")
+        self.assertIn("Период прочитан не весь", out)
+        self.assertIn("#14", out)
+        self.assertNotIn("#12 ", out)
+        self.assertIn("сообщений нет", self.run_cmd(FakeClient(chat[3:]), "tg-read", "Аня", "--hours", "1"))
+        for bad in ("0", "169", "x"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                accounts.parser().parse_args(["tg-read", "Аня", "--hours", bad])
 
     def test_codes_hidden_and_file_named(self):
         out = self.run_cmd(FakeClient([message(1, "пароль: qwerty77", m=media("MessageMediaDocument"), file=FakeFile("акт.pdf"))]),

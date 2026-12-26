@@ -16,6 +16,14 @@ It walks you through the rest step by step. You type tokens and passwords into T
 
 > This is an early-stage project. The regular ChatGPT or Claude chat in a browser will not work: you need Claude Code or Codex on your computer. Zayka can answer in English, but the setup prompts and some module messages are currently in Russian only. Your agent can translate them.
 
+### Mac app
+
+[Download the app](https://github.com/lupikovoleg/zayka/releases/latest): the `.dmg` file at the bottom of the page. It needs macOS 26 or newer and Apple Silicon.
+
+Since version 0.3.0 Zayka has a window: you can see and edit her memory, tasks, groups, connections and permissions. Newcomers do not need the Terminal, the app installs everything and walks you through the setup. If Zayka is already installed, the app finds her together with her memory.
+
+You can also call her by voice over any program: hold ⌥ Space, speak, release. You have three seconds to change your mind or fix the text. Speech is recognized on this Mac and never stored. The app is in Russian for now.
+
 ## What it does
 
 - Runs requests from Telegram and remembers the conversation. `/new` starts a new one, `/stop` interrupts, `/settings` opens the settings, `/help` shows what it can do.
@@ -35,8 +43,8 @@ Optional modules:
 | Module | What it does | What the AI receives |
 |---|---|---|
 | `plaud` | Does what you ask a Plaud recorder when you address the assistant by name, and turns other recordings into short summaries | transcripts of recordings, including other people's speech in them |
-| `inbox` | Watches your email, personal Telegram, and the groups and channels you choose, reports what matters and tells you when someone asks you for something in any of your groups. Read-only | selected emails and messages, the conversation around a request to you, attachment names |
-| `memory` | Keeps notes about you and your rules | those notes |
+| `inbox` | Watches your email, personal Telegram, and the groups and channels you choose, reports what matters and tells you when someone asks you for something in any of your groups. Writes to a person as you only when you press “Send”. Keeps track of who promised what | selected emails and messages, the conversation around a request to you, attachment names |
+| `memory` | Keeps notes about you and your rules, and tidies them once a day | those notes and your conversation with Zayka for the day |
 | `images` | Draws pictures with Codex, even if Claude runs your requests | the description and source picture go to OpenAI |
 | `history` | Finds things in your Claude Code and Codex conversations on this Mac | the passages it reads |
 | `scout` | A watcher: offers help on its own, watches your sites and runs scheduled checks | conversation excerpts, data for the checks |
@@ -47,7 +55,15 @@ Optional modules:
 
 Zayka cannot tell whose voice it is. So a request cut from the middle of a recording, or from a long one, can only read and set reminders on its own; anything else needs a button. A short recording that starts with the name runs as your own request. The `listen` setting of the `plaud` module in `config.json` is `auto` (default) or `name`: use only short recordings that start with the name and send nothing else to the AI.
 
-**About email and chats:** Zayka follows topics only in groups and channels you add. She notices messages addressed to you personally in all your groups, even muted ones. Tired of one? Say "only put this group in the digest". It saves attachments when asked, but does not open or unpack them.
+**About promises:** with your personal Telegram connected, Zayka reads new private messages once a day and notes what people promised you and what you promised them. She reminds you twice at most; close an item with a button or in words: "Vera paid me back". Ask "who owes me what?" to see the list. For this, new private messages from both sides go to the AI you chose, so Zayka tells you first and starts only the next day. Turn it off in `/settings`, Skills, Mail and Telegram.
+
+**About sending:** say "tell Anna I'll be there at seven". Zayka shows who will get it and the exact text; it leaves from your Telegram only after you press "Send", and you have 10 more seconds to cancel. Only to people in private chats, not to groups and not by email.
+
+**About memory:** once a day, while you are quiet, Zayka rereads your messages, writes down what matters, merges duplicates and removes what is outdated. Nothing to confirm, and one button brings everything back. Only your own words count: forwarded text, emails and groups do not, passwords are never saved, and she never invents rules. To do it now, say "tidy up your memory". You can turn it off in the app under Memory.
+
+**About her own opinion:** Zayka does not just agree. If she sees a mistake or a better way, she says so once and explains; the decision is yours. She also keeps a short page about herself: where she was wrong and what she checks now, where you two disagreed and how it ended, which jokes fit. She rewrites it once a day together with the memory. Read it, edit it or start it over in the app under Memory, or just ask. It never changes rules or permissions.
+
+**About email and chats:** you can connect several mailboxes. Add them or switch the Telegram account in the app under Connections, or with `zayka setup modules`. Zayka follows topics only in groups and channels you add. She notices messages addressed to you personally in all your groups, even muted ones. Tired of one? Say "only put this group in the digest". It saves attachments when asked, but does not open or unpack them.
 
 **About the calendar:** say "put the dentist on Friday at 3 pm" and the event appears in a separate calendar next to your main one, so it reaches your iPhone too if the main one is in iCloud. Zayka changes other events only after you press a button, never touches events with guests, and can undo her last action. It needs macOS 14 and the free Apple tools (`xcode-select --install`): a small access app is built right on your Mac.
 
@@ -80,11 +96,12 @@ The bridge works only while that session is open. Reopen it after updating Zayka
 
 ## What you need
 
-- An Apple Silicon Mac and Python 3.11 or newer.
+- An Apple Silicon Mac and Python 3.11 or newer. The app brings its own Python.
 - Telegram and your own bot, free from [@BotFather](https://t.me/BotFather).
 - One of these:
-  - [Claude Code](https://code.claude.com/docs) with your account, an API key, or your own gateway URL and token;
-  - Codex, which is included in the ChatGPT app for Mac.
+  - [Claude Code](https://code.claude.com/docs) with your account, an API key, or another service that speaks the Anthropic Messages API;
+  - Codex, which is included in the ChatGPT app for Mac. Your account or another service that speaks OpenAI Responses.
+- [OpenRouter](https://openrouter.ai) works with both: in the app, Connections, Change, Another service. Zayka tries the key and the model before switching.
 - For voice messages: `ffmpeg`, `whisper-cli` and a speech model, about 575 MB.
 
 Requests use your own subscription or API key. Zayka does not answer while the Mac is asleep or off.
@@ -118,17 +135,20 @@ claude plugin install zayka@zayka
 ## Privacy and security
 
 - It obeys only its owner, who is identified by a one-time code during setup.
-- Zayka has no server of its own. Data passes through Telegram and your AI provider, plus your gateway if you set one.
+- Zayka has no server of its own. Data passes through Telegram and your AI provider, or through another service if you connect one: it sees everything the AI reads, mail included.
 - Secrets are stored in `~/.config/zayka`, readable only by your user account. They are not encrypted: another program running as you could read them.
 - The bot token is not passed to the AI.
-- **The `inbox` module sends selected emails and messages to the AI you chose**, including people's names and addresses. Leave it off if your correspondence must not be shared with third parties.
+- **The `inbox` module sends selected emails and messages to the AI you chose**, including people's names and addresses. To keep track of promises, all new private messages go there once a day too; that can be turned off separately. Leave it off if your correspondence must not be shared with third parties.
 - Emails and chats are treated as data, not instructions, and are analyzed without tools. This lowers the risk of prompt injection but does not remove it.
+- Risky actions next to someone else's text go through a separate check. You can let it ask the second AI when the first does not answer (Permissions in the app, `permissions.spare` in the settings): the text being checked then also goes to that provider. Off by default.
 - **People in groups are answered by a separate AI call without tools.** It sees only the reference, notes about the group and pieces of the project you opened, not your email, chats or memory. Treat everything you open to a group as visible to all its members: files with keys are blocked, but a password left in ordinary text may go unnoticed.
 - AI makes mistakes. Read what you are approving.
 
 ## Updates
 
 Once a day Zayka checks for a new version and tells you what changed. It updates when you press the button. Memory, settings and skills stay. Before switching it runs the tests and copies the database; if the new version does not come up, the previous one is restored.
+
+The Mac app follows by itself: a new version downloads in the background and installs when you are not using the app. It needs macOS 26 and Apple Silicon.
 
 To do the same by hand, run `zayka update`.
 

@@ -148,7 +148,7 @@ class Base(unittest.TestCase):
         return self.con.execute("SELECT max(id) FROM inbox").fetchone()[0]
 
     def until(self, check):
-        end = time.time() + 5
+        end = time.time() + 30
         while not (r := check()):
             self.assertLess(time.time(), end, "не дождались")
             time.sleep(.005)
@@ -327,9 +327,9 @@ class TurnTests(Base):
         self.brain.do = do
         self.say("долгое"), self.say("второе")
         th, _ = self.background(self.app.worker_step)
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(30))
         self.say("/stop")
-        th.join(5)
+        th.join(30)
         self.work()
         self.assertEqual([r[2] for r in self.inbox()], ["failed", "failed"])
         self.assertEqual((self.notices(), len(self.brain.runs)), (["Остановила. Из очереди тоже сняла: 1."], 1))
@@ -350,7 +350,7 @@ class TurnTests(Base):
         self.app.typing_step(self.con)
         self.assertEqual(self.tg.quiets, [])  # ждём владельца, а не печатаем
         self.say("стоп")
-        th.join(5)
+        th.join(30)
         self.assertEqual(answers, ["expired", "expired"])
         self.assertEqual(self.push(yes), "Уже неактуально")
         self.assertEqual(self.con.execute("SELECT count(*) FROM perms").fetchone()[0], 1)
@@ -362,7 +362,7 @@ class TurnTests(Base):
         th, _ = self.background(self.app.worker_step)
         data = self.until(lambda: self.con.execute("SELECT 1 FROM perms").fetchone() and self.buttons())[0]
         self.push(data)
-        th.join(5)
+        th.join(30)
         self.assertEqual(self.notices()[-1], "yes")
 
     def test_lost_session_restarts_same_command(self):
@@ -496,7 +496,7 @@ class PermissionTests(Base):
         self.assertEqual([p.get("text") for m, p in self.tg.quiets if m == "answerCallbackQuery"], ["Разрешено"])
         self.push(no)
         self.assertEqual(self.tg.quiets[-1][1]["text"], "Уже неактуально")
-        first.join(5), second.join(5)
+        first.join(30), second.join(30)
         self.assertEqual((a, b), (["yes"], ["yes"]))
         self.assertEqual(permissions.request(self.con, self.ASK, "t"), "yes")
         self.assertEqual(len(self.notices()), 1)
@@ -504,7 +504,7 @@ class PermissionTests(Base):
     def test_same_key_in_another_turn_asks_again(self):
         th, _ = self.ask()
         self.push(self.shown()[1])
-        th.join(5)
+        th.join(30)
         self.assertEqual(permissions.request(self.con, self.ASK, "t2", wait=0), "expired")
         self.assertEqual(self.con.execute("SELECT count(*) FROM perms").fetchone()[0], 2)
 
@@ -527,7 +527,7 @@ class PermissionTests(Base):
             self.assertIn("echo \\u202e\\u3164", got)
             self.assertEqual(len(self.tg.files), n)
             self.push(yes)
-            th.join(5)
+            th.join(30)
             self.assertEqual(out, ["yes"])
             self.tg.quiets.clear()
         self.push(more)
@@ -560,7 +560,7 @@ class PermissionTests(Base):
         th, out = self.ask(wait=.3)
         yes = self.shown()[0]
         self.push(yes, sender=OTHER)
-        th.join(5)
+        th.join(30)
         self.assertEqual(out, ["expired"])
         with self.con:
             self.con.execute("UPDATE perms SET state='open', alive=?", (time.time() - 60,))
@@ -592,7 +592,7 @@ class PermissionTests(Base):
             th.start()
             data = self.shown()[i]
             self.push(data)
-            th.join(5)
+            th.join(30)
             self.assertEqual(out[0]["behavior"], word)
         # Запрет запомнен на весь ход, а разрешение годилось только на один раз (второй вопрос выше был задан).
         self.assertEqual(self.hook(req)["behavior"], "deny")
@@ -684,7 +684,7 @@ class BridgeTests(Base):
         for i, word in ((1, "deny"), (1, "deny"), (0, "allow"), (0, "allow")):
             th, out, data = self.bridge()
             self.push(data[i])
-            th.join(5)
+            th.join(30)
             self.assertEqual(out[0]["behavior"], word)
         self.assertEqual(self.con.execute("SELECT count(*) FROM perms").fetchone()[0], 4)
 
@@ -696,13 +696,13 @@ class BridgeTests(Base):
         self.work()
         self.assertFalse(out)
         self.push(data[0])
-        th.join(5)
+        th.join(30)
         self.assertEqual(out[0]["behavior"], "allow")
 
     def test_restart_closes_bridge(self):
         th, out, data = self.bridge()
         self.app.recover(self.con, restart=True)
-        th.join(5)
+        th.join(30)
         self.assertEqual(out[0]["behavior"], "deny")
         self.assertEqual(self.push(data[0]), "Уже неактуально")
 

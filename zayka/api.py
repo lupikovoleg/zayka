@@ -17,8 +17,16 @@ class NotLoggedIn(ZaykaError):
     pass
 
 
+class Limit(ZaykaError):
+    """Поставщик ИИ просит подождать: лимит подписки кончился или запросов слишком много."""
+
+
 class Done(str):
-    """Ответ on_button, после которого вопрос закрыт: вместо кнопок останется этот текст."""
+    """Ответ on_button, после которого вопрос закрыт: вместо кнопок останется этот текст и, если нужна, ещё одна кнопка [подпись, data]."""
+    def __new__(cls, text, button=None):
+        self = super().__new__(cls, text)
+        self.button = button
+        return self
 
 
 @dataclass

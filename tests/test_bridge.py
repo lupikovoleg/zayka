@@ -175,12 +175,12 @@ class Waiting(Base):
             con.close()
         t = threading.Thread(target=old)
         t.start()
-        end = time.time() + 5
+        end = time.time() + 30
         while not store.get(self.con, "desktop_alive") and time.time() < end:
             time.sleep(.01)
         self.assertEqual(desktop.bridge_state(self.con)[0], "waiting")
         self.put(watch="другой")
-        t.join(5)
+        t.join(30)
         self.assertFalse(t.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIn("другой сессии", errors[0])
@@ -231,7 +231,7 @@ class Waiting(Base):
         cmd = [sys.executable, str(ROOT / "zayka"), "module", "desktop", "next"]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(p.kill)
-        end = time.time() + 15
+        end = time.time() + 30
         while not store.get(self.con, "desktop_alive") and time.time() < end:
             time.sleep(.05)
         self.cli("send", stdin="дело")

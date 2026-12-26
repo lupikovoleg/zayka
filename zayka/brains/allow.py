@@ -80,6 +80,8 @@ def main():
     seen = store.seen(con, turn)
     con.close()
     got = verdict(req, who, seen)
+    if got == "allow" and req.get("tool_name") == "Bash" and common.foreign_note(turn, str((req.get("tool_input") or {}).get("command") or "")):
+        got = "judge"
     if got == "deny":
         why = persona.t(config.load(), refusal(req["tool_name"], who))
     if got in ("judge", "ask"):
@@ -90,6 +92,9 @@ def main():
         got, why = answer["behavior"], answer.get("message", "")
         if got == "allow" and (text := added(req, turn, "midway_step")):    # пришло, пока ждали судью или кнопку
             got, why = "deny", text
+    if got == "allow":
+        inp = req.get("tool_input") or {}
+        judge.outside(turn, req.get("tool_name") or "", " ".join(str(inp.get(k) or "") for k in ("command", *set(LOOKS.values()))))
     say(got, why)
 
 

@@ -2,18 +2,16 @@
 import json
 import os
 import re
-import sys
 import time
-import unicodedata
 
 from ... import config, store
 from ...api import ZaykaError
 from ...brains import common
 from ...permissions import soft
-from ..inbox.text import BLANK, cut, framed, hide
-from .desk import PROMPT, SCHEMA, Places, find, set_place
+from ..inbox.text import cut, framed, hide, stdin_text as text_in
+from .desk import ABOUT, PROMPT, SCHEMA, Places, find, set_place
 
-ABOUT, MANNER, DRAFT = 6000, 1500, 1000
+MANNER, DRAFT = 1500, 1000
 HELP = PROMPT
 
 
@@ -79,24 +77,14 @@ def show(con, chat, name):
 
 
 def log(con, chat):
-    return [{"когда": time.strftime("%d.%m %H:%M", time.localtime(at)), "вид": k, "кто": w, "текст": cut(t or "", 700), "ответ": a, "состояние": s}
-            for k, w, t, a, s, at in con.execute("SELECT kind, who, text, answer, state, at FROM places_log WHERE chat=? AND kind!='card' "
+    return [{"когда": time.strftime("%d.%m %H:%M", time.localtime(at)), "вид": k, "кто": w, "текст": cut(t or "", 700), "ответ": a, "состояние": s, **({"не пропущен, потому что": why} if (why := json.loads(m or "{}").get("held")) else {})}
+            for k, w, t, a, s, at, m in con.execute("SELECT kind, who, text, answer, state, at, more FROM places_log WHERE chat=? AND kind!='card' "
                                                  "ORDER BY id DESC LIMIT 30", (chat,)).fetchall()[::-1]]
 
 
 def facts(con, chat):
     return [{"номер": i, "что": f, "кто сказал": w, "когда": time.strftime("%d.%m.%Y", time.localtime(at))} for i, f, w, at in con.execute(
         "SELECT id, fact, who, at FROM places_facts WHERE chat=? ORDER BY at", (chat,))]
-
-
-def text_in(limit):
-    # Невидимого владелец на карточке не заметил бы.
-    text = "".join(c for c in sys.stdin.read() if c in "\n\t\u200d\ufe0f" or c not in BLANK and unicodedata.category(c)[0] != "C").strip()
-    if not text or len(text) > limit:
-        raise ZaykaError("Нужен текст из stdin." if not text else f"Длиннее {limit} знаков, сократи.")
-    if hide(text) != text:
-        raise ZaykaError("В тексте похоже на пароль, ключ или код. В группу такое нельзя, убери.")
-    return text
 
 
 def cli(argv):

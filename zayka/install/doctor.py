@@ -59,30 +59,37 @@ def running():
 def redact(text, sec):
     """Последняя страховка: значение секрета не печатаем, откуда бы оно ни взялось."""
     for k, v in sec.items():
-        if k not in ("OWNER_ID", "GATEWAY_URL") and v:
+        if k not in ("OWNER_ID", "GATEWAY_URL", "CODEX_GATEWAY_URL") and v:
             text = text.replace(str(v), "[скрыто]")
     return text
+
+
+PARTS = (("Основа", base), ("Telegram", telegram), ("ИИ", brain), ("Модули", modules), ("Голосовые", speech), ("Служба", running))
+
+
+def rows(parts=PARTS):
+    """[(раздел, True | None | False, текст)]. None: не поломка, но стоит знать."""
+    try:
+        sec = config.secrets()
+    except (SystemExit, ValueError):
+        sec = {}
+    for title, part in parts:
+        try:
+            got = [(ok, text if ok or not why else f"{text}: {why}") for ok, text, why in part()]
+        except (ZaykaError, SystemExit) as e:
+            got = [(False, f"{title}: {e}")]
+        except Exception as e:
+            got = [(False, f"{title}: сбой проверки, {type(e).__name__}")]
+        yield from ((title, ok, redact(text, sec)) for ok, text in got)
 
 
 def main(argv):
     if not (config.home() / "config.json").exists():
         print("Зайка ещё не настроена. В Терминале: zayka setup")
         return 1
-    try:
-        sec = config.secrets()
-    except (SystemExit, ValueError):
-        sec = {}
     bad = 0
-    for title, part in (("Основа", base), ("Telegram", telegram), ("ИИ", brain), ("Модули", modules),
-                        ("Голосовые", speech), ("Служба", running)):
-        try:
-            rows = [(ok, text if ok or not why else f"{text}: {why}") for ok, text, why in part()]
-        except (ZaykaError, SystemExit) as e:
-            rows = [(False, f"{title}: {e}")]
-        except Exception as e:
-            rows = [(False, f"{title}: сбой проверки, {type(e).__name__}")]
-        for ok, text in rows:
-            bad += ok is False
-            print("[ок]  " if ok else "[!]   " if ok is None else "[нет] ", redact(text, sec))
+    for _, ok, text in rows():
+        bad += ok is False
+        print("[ок]  " if ok else "[!]   " if ok is None else "[нет] ", text)
     print("\nВсё в порядке." if not bad else f"\nТребует внимания: {bad}.")
     return 1 if bad else 0

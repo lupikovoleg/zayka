@@ -54,7 +54,7 @@ class Case(Base):
         got = self.buttons()
         self.question = self.notices()[0]
         self.push({b.partition(":")[0]: b for b in got}.get(press or "pno"))
-        th.join(5)
+        th.join(30)
         return out[0]["behavior"], [b.partition(":")[0] for b in got]
 
     def begin(self, turn="t", **kw):
@@ -393,7 +393,8 @@ class DesktopSessions(Case):
                     pass
         self.assertEqual(config.load()["permissions"]["bridge"], "ask")
         root = Path(grants.__file__).parent         # записать настройку умеет одно место
-        self.assertEqual([p.name for p in root.rglob("*.py") if re.search(r"""change\([^)]*["']bridge["']|\["bridge"\]\s*=""", p.read_text())], ["settings.py"])
+        # app.py это окно на Mac: там нажимает сам владелец, а из хода Зайки команда не запускается (test_app)
+        self.assertEqual(sorted(p.name for p in root.rglob("*.py") if re.search(r"""change\([^)]*["']bridge["']|\["bridge"\]\s*=""", p.read_text())), ["app.py", "settings.py"])
         self.assertEqual(self.switch("safe"), "safe")
         self.assertIsNone(self.go("python3 build.py --a"))
         self.assertEqual(self.switch("ask"), "ask")

@@ -2,7 +2,10 @@
 import json
 import re
 import secrets
+import sys
 import unicodedata
+
+from ...api import ZaykaError
 
 STRONG = re.compile(
     r"просроч|задолженн|до \d{1,2}[ .](?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек|\d)|срочн|"
@@ -100,6 +103,16 @@ def clean(text, limit):
     text = "".join(c if c in "№…™½¼¾²³" else unicodedata.normalize("NFKC", c) for c in text)
     text = "".join(c for c in text if c.isspace() or c not in BLANK and unicodedata.category(c)[0] != "C")
     return cut(" ".join(LINK.sub("[ссылка]", text).split()), limit)
+
+
+def stdin_text(limit):
+    """Текст, который увидят другие люди. Невидимого владелец на карточке не заметил бы, а код или пароль уходить не должен."""
+    text = "".join(c for c in sys.stdin.read() if c in "\n\t\u200d\ufe0f" or c not in BLANK and unicodedata.category(c)[0] != "C").strip()
+    if not text or len(text) > limit:
+        raise ZaykaError("Нужен текст из stdin." if not text else f"Длиннее {limit} знаков, сократи.")
+    if hide(text) != text:
+        raise ZaykaError("В тексте похоже на пароль, ключ или код. Такое другим людям нельзя, убери.")
+    return text
 
 
 def framed(text):

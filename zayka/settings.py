@@ -12,6 +12,7 @@ NAMING = 600                                    # столько ждём имя
 WORDS, HELP = ("настройки", "settings"), ("помощь", "help")
 LEVELS = {"ask": ("Чаще", "More often"), "normal": ("Обычно", "Normal"), "trust": ("Реже", "Less often")}
 BRIDGE = {"ask": ("Спрашивать обо всём", "Ask about everything"), "safe": ("Безопасное без вопроса", "Safe things without asking")}
+SECRETS = {"on": ("Присылать по моей просьбе", "Send when I ask"), "off": ("Не присылать", "Do not send")}
 NEVER = {**LEVELS, "free": ("Никогда", "Never")}      # в знакомстве не предлагаем
 MODELS = {"": ("Как в Claude Code", "As in Claude Code"), "opus": ("Opus, вдумчивая", "Opus, thorough"),
           "sonnet": ("Sonnet, быстрее", "Sonnet, faster"), "haiku": ("Haiku, самая быстрая", "Haiku, fastest")}
@@ -42,11 +43,16 @@ TEXTS = {
               "• <b>Less often:</b> only about clearly dangerous things\n\nReading and looking never needs a question."),
     "level_free": ("\n• <b>Никогда:</b> всё делаю сам{а|}", "\n• <b>Never:</b> I do everything on my own"),
     "free": ("<b>Делать всё без вопросов?</b>\nПо твоей просьбе буду сразу удалять, отправлять, платить, ставить программы и править себя. "
-             "Ошибку не всегда можно отменить.\n\nЕсли действие мог подсказать чужой текст, например письмо, не сделаю и напишу об этом.\n\n"
+             "Ошибку не всегда можно отменить.\n\nОткажусь, только если увижу, что на опасное действие меня подбивает чужой текст, например письмо.\n\n"
              "<i>Сессий Claude Desktop это не касается, у них своя настройка.</i>",
              "<b>Do everything without questions?</b>\nWhen you ask for something, I will delete, send, pay, install and change myself right away. "
-             "A mistake cannot always be undone.\n\nIf someone else's text, such as an email, may have suggested an action, I won't do it and will tell you.\n\n"
+             "A mistake cannot always be undone.\n\nI will refuse only when I see that someone else's text, such as an email, is pushing me into something dangerous.\n\n"
              "<i>Claude Desktop sessions are not affected, they have their own setting.</i>"),
+    "secrets": ("<b>Присылать сюда твои пароли и коды?</b>\nЕсли включить, по твоей просьбе найду пароль, код входа или ключ и пришлю в этот чат. Больше никому.\n\n"
+                "Сообщение останется в Telegram. Увидел и скопировал: лучше удали.",
+                "<b>Send your passwords and codes here?</b>\nIf turned on, I will find a password, a sign-in code or a key when you ask and send it to this chat. To no one else.\n\n"
+                "The message stays in Telegram, so it is better to delete it once you have copied it."),
+    "b_secrets": ("Пароли и коды", "Passwords and codes"),
     "b_free": ("Да, не спрашивать", "Yes, don't ask"),
     "free_on": ("<b>Теперь делаю всё без вопросов</b>\nЧто сделано: /status\nВернуть вопросы: /settings → «Вопросы»",
                 "<b>I now do everything without questions</b>\nWhat was done: /status\nBring questions back: /settings → “Questions”"),
@@ -76,6 +82,12 @@ TEXTS = {
                 "<b>My skills</b>\nA check mark means it is on. Tap one to learn more."),
     "on": ("Включить", "Turn on"), "off": ("Выключить", "Turn off"),
     "soon": ("\n\n<i>Подействует, как только закончу текущие дела.</i>", "\n\n<i>This takes effect as soon as I finish what I'm doing.</i>"),
+    "sw_tidy": ("Навожу порядок в памяти сам{а|}", "Tidy my memory by myself"), "sw_tidy_tell": ("Пишу, что изменилось", "Tell what changed"),
+    "sw_debts": ("Веду договорённости", "Keep track of promises"),
+    "about_tidy": ("\n\nРаз в день перечитываю наши разговоры, записываю важное, убираю повторы и устаревшее.",
+                   "\n\nOnce a day I reread our talks, write down what matters and remove what is repeated or outdated."),
+    "about_debts": ("\n\nРаз в день читаю новые личные сообщения в Telegram и записываю, кто кому что обещал.",
+                    "\n\nOnce a day I read new private Telegram messages and note who promised what to whom."),
     "is_on": ("Включено.", "It is on."),
     "terminal": ("Здесь нужен вход или ключ, поэтому включить можно только на компьютере. Открой программу «Терминал» и введи:\n"
                  "<code>zayka setup modules</code>",
@@ -103,12 +115,11 @@ def label(cfg, pair):
 
 def change(cfg, *path, value):
     """В файл и в работающие настройки. Файл читаем заново: его мог поменять установщик."""
-    fresh = config.load()
-    for root in (fresh, cfg):
-        for key in path[:-1]:
-            root = root.setdefault(key, {})
-        root[path[-1]] = value
-    config.save(fresh)
+    with config.editing() as fresh:
+        for root in (fresh, cfg):
+            for key in path[:-1]:
+                root = root.setdefault(key, {})
+            root[path[-1]] = value
 
 
 # ---------- экраны ----------
@@ -138,7 +149,7 @@ def home(con, cfg):
     from . import news
     on = ", ".join(label(cfg, MODULES[n]) for n in packages() if is_on(cfg, n))
     level = cfg["permissions"].get("level")
-    buttons = [[label(cfg, TEXTS[f"b_{k}"]), f"s:{k}"] for k in ("name", "level", "model", "modules")]
+    buttons = [[label(cfg, TEXTS[f"b_{k}"]), f"s:{k}"] for k in ("name", "level", "secrets", "model", "modules")]
     if v := news.waiting(con):
         buttons.append([t(cfg, "b_update", v=v), f"u:go:{v}"])
     return t(cfg, "home", name=cfg["name"], level=label(cfg, NEVER.get(level, LEVELS["ask"])).lower(), model=model(cfg),
@@ -154,6 +165,10 @@ def level_screen(con, cfg):
     text = t(cfg, "level") if hello else t(cfg, "level").replace("\n\n", t(cfg, "level_free") + "\n\n")
     return text, options(cfg, "level", LEVELS if hello else NEVER, cfg["permissions"].get("level")) + (
         [] if hello else [[t(cfg, "b_bridge"), "s:bridge"]] * is_on(cfg, "desktop") + back(cfg))
+
+
+def secrets_screen(cfg):
+    return t(cfg, "secrets"), options(cfg, "secrets", SECRETS, "on" if cfg["permissions"].get("secrets") is True else "off") + back(cfg)
 
 
 def bridge_screen(con, cfg):
@@ -189,15 +204,24 @@ def by_button(cfg, name):
     return cfg["modules"].get(name, {}).get("ready") or name in SIMPLE and (name != "images" or setup.offered(name, None))
 
 
+SWITCHES = {"memory": ("tidy", "tidy_tell"), "inbox": ("debts",)}       # что ещё можно выключить внутри умения. Нет в настройках: включено
+
+
+def switched(cfg, name, key):
+    return cfg["modules"].get(name, {}).get(key) is not False
+
+
 def module_screen(cfg, name, more=""):
     from .install import setup
     about, on = next((m[2] for m in setup.MODULES if m[0] == name), ""), is_on(cfg, name)
     text = f"<b>{label(cfg, MODULES[name])}</b>\n{permissions.soft(about)}"
     if on:
-        text += "\n\n" + t(cfg, "is_on")
+        text += "".join(t(cfg, f"about_{k}") for k in SWITCHES.get(name, ()) if f"about_{k}" in TEXTS) + "\n\n" + t(cfg, "is_on")
     elif not by_button(cfg, name):
         return f"{text}\n\n{t(cfg, 'terminal')}", back(cfg, "modules")
-    return text + more, [[t(cfg, "off" if on else "on"), f"s:{'off' if on else 'on'}:{name}"], *back(cfg, "modules")]
+    extra = [[("✓ " if switched(cfg, name, k) else "") + t(cfg, f"sw_{k}"), f"s:switch:{name}-{k}"] for k in SWITCHES.get(name, ())
+             if on and (k != "tidy_tell" or switched(cfg, name, "tidy"))]
+    return text + more, [*extra, [t(cfg, "off" if on else "on"), f"s:{'off' if on else 'on'}:{name}"], *back(cfg, "modules")]
 
 
 def gender_screen(cfg):
@@ -279,6 +303,10 @@ def press(con, cfg, arg):
         if value:
             change(cfg, "permissions", "bridge", value=value)
         return bridge_screen(con, cfg)
+    if verb == "secrets" and not greeting and (not value or value in SECRETS):
+        if value:
+            change(cfg, "permissions", "secrets", value=value == "on")
+        return secrets_screen(cfg)
     if verb == "model" and ":" not in arg:
         return model_screen(cfg)
     if verb == "model" and value in MODELS and cfg["brain"] == "claude":
@@ -288,6 +316,10 @@ def press(con, cfg, arg):
         return modules_screen(cfg)
     if verb == "module" and value in packages():
         return module_screen(cfg, value)
+    name, _, key = value.partition("-")
+    if verb == "switch" and key in SWITCHES.get(name, ()) and is_on(cfg, name):
+        change(cfg, "modules", name, key, value=not switched(cfg, name, key))
+        return module_screen(cfg, name)
     if verb in ("on", "off") and value in packages() and is_on(cfg, value) != (verb == "on"):
         if verb == "on" and not by_button(cfg, value):
             return module_screen(cfg, value)

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
-from zayka.api import NotLoggedIn, ZaykaError
+from zayka.api import Limit, NotLoggedIn, ZaykaError
 from zayka.brains import common, create
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -118,7 +118,7 @@ class ClaudeTest(Base):
     def test_errors(self):
         for mode, kind in (({"api_error": "no_credential", "result": "СЕКРЕТ"}, NotLoggedIn),
                            ({"api_error_status": 401, "result": "СЕКРЕТ"}, NotLoggedIn),
-                           ({"api_error_status": 429, "result": "СЕКРЕТ Please run /login"}, ZaykaError),
+                           ({"api_error_status": 429, "result": "СЕКРЕТ Please run /login"}, Limit),
                            ("junk", ZaykaError)):
             self.mode(mode)
             with self.subTest(mode), self.assertRaises(ZaykaError) as e:

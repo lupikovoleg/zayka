@@ -12,6 +12,7 @@
   extension new|check|install|list|disable|remove ИМЯ   постоянные умения, которые Зайка пишет себе сама
   extension set ИМЯ НАСТРОЙКА ЗНАЧЕНИЕ   настройка умения, действует сразу
   permission-hook                      хук Claude Code: вопрос о разрешении уходит в Telegram
+  app                                  связь с приложением для Mac: строки JSON, из самой Зайки не работает
   setup | doctor | service | update | migrate   установка и обслуживание
   self [start|check|install "зачем"|back [official]]   правка собственного кода
 """
@@ -159,6 +160,9 @@ def main(argv):
         if cmd == "permission-hook":
             from . import permissions
             return permissions.hook_main()
+        if cmd == "app":
+            from . import app
+            return app.main(rest)
         if cmd == "routine":
             from . import routines
             return routines.main(rest)

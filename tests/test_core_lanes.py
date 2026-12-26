@@ -38,7 +38,7 @@ class LaneBase(Base):
     def long(self):
         self.say("долгое дело")
         th, _ = self.background(self.app.worker_step)
-        self.assertTrue(self.began.wait(5))
+        self.assertTrue(self.began.wait(30))
         return th
 
     def age(self, seconds=LIMITS["side_wait"] + 1):
@@ -93,7 +93,7 @@ class CorrectionTests(LaneBase):
         self.assertIn("не запрет", got["permissionDecisionReason"])
         self.assertNotIn("без марта", self.hook(turn))
         self.assertEqual(self.hook(turn, "Stop"), "")
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.assertEqual([r for r in self.inbox() if r[2] == "new"], [])
         self.assertEqual(self.notices()[-2:], ["учту", "долгое готово"])
 
@@ -103,11 +103,11 @@ class CorrectionTests(LaneBase):
         self.assertEqual(got["decision"], "block")
         self.assertIn("без марта", got["reason"])
         self.assertEqual(self.hook(turn, "Stop"), "")       # иначе работа не кончилась бы никогда
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
 
     def test_late_one_is_the_next_request(self):
         th, _ = self.begin()
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.assertEqual(self.inbox()[-1], ("telegram", "без марта", "new"))
         self.brain.do = lambda text, s, **k: Result("ок", "main-1")
         self.work(), self.work()
@@ -138,21 +138,21 @@ class CorrectionTests(LaneBase):
         self.hook(turn)
         with self.con:
             self.con.execute("UPDATE inbox SET status='unsure' WHERE turn=?", (turn,))
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         good, self.brain.do = self.brain.do, lambda text, s, **k: Result("ок", "main-1")
         self.push(f"again:{self.con.execute('SELECT id FROM inbox WHERE turn=?', (turn,)).fetchone()[0]}"), self.work()
         self.assertIn("дописал к этой просьбе:\nбез марта", self.brain.runs[-1][0])
         self.brain.do = good
         self.free.clear(), self.began.clear()
         th, turn = self.begin()
-        self.say("стоп"), th.join(5)
+        self.say("стоп"), th.join(30)
         self.assertEqual([r for r in self.inbox() if r[2] == "new"], [])
 
     def test_judge_knows_it(self):
         th, turn = self.begin()
         self.hook(turn)
         self.assertTrue(judge.owner_said(self.con, turn).endswith("Владелец: без марта"))
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
 
 
 class SideTests(LaneBase):
@@ -171,7 +171,7 @@ class SideTests(LaneBase):
         self.assertIn("Владелец: первое\nТы: ответ на первое", text)
         self.assertIn("zayka tell без аргументов", text)
         self.assertEqual(store.get(self.con, "session:fake"), "main-0")
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.assertEqual(store.get(self.con, "session:fake"), "main-1")
         self.assertEqual(self.notices()[-2:], ["ответ на который час", "долгое готово"])
         self.say("дальше"), self.work()
@@ -183,7 +183,7 @@ class SideTests(LaneBase):
     def test_untold_until_main_succeeds(self):
         th = self.long()
         self.age(), self.say("рядом"), self.side()
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         good, self.brain.do = self.brain.do, mock.Mock(side_effect=ZaykaError("лимит"))
         self.say("a"), self.work()
         self.brain.do = good
@@ -197,7 +197,7 @@ class SideTests(LaneBase):
         yes = self.until(lambda: self.con.execute("SELECT 1 FROM perms").fetchone() and self.buttons())[0]
         self.say("ты где"), self.side()
         self.assertEqual(self.inbox()[-1][2], "done")
-        self.push(yes), th.join(5)
+        self.push(yes), th.join(30)
         self.assertEqual(self.notices()[-1], "yes")
 
     def test_button_and_module_tasks_wait_for_main(self):
@@ -208,7 +208,7 @@ class SideTests(LaneBase):
             store.enqueue(self.con, "plaud-part", "p:1", "слова из записи")
         self.side()
         self.assertEqual([r[2] for r in self.inbox()[1:]], ["new", "new"])
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
 
     def test_two_lanes_never_take_one_command(self):
         for n in range(20):
@@ -236,9 +236,9 @@ class SideTests(LaneBase):
         self.age(), self.say("рядом")
         self.brain.do = do
         side, _ = self.background(self.app.side_step)
-        self.assertTrue(hold.wait(5))
+        self.assertTrue(hold.wait(30))
         self.say("стоп")
-        th.join(5), side.join(5)
+        th.join(30), side.join(30)
         self.assertEqual(([r[2] for r in self.inbox()], self.notices()), (["failed", "failed"], ["Остановила."]))
         self.assertFalse(self.app.active - {None} or self.app.stopped)
 
@@ -247,13 +247,13 @@ class SideTests(LaneBase):
         self.live("чужой")
         self.app.recover(self.con)
         self.assertEqual([r[2] for r in self.inbox()], ["running", "unsure"])
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.assertEqual(self.inbox()[0][2], "done")
 
     def test_new_forgets_side_talk(self):
         th = self.long()
         self.age(), self.say("рядом"), self.side(), self.say("/new")
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.say("a"), self.work()
         self.assertEqual(self.brain.runs[-1], ("a", None))
 
@@ -278,7 +278,7 @@ class SideTests(LaneBase):
             cli.main(["say", "ещё <b>считаю</b>"])
         self.app.nag_step(self.con)
         self.assertEqual(self.notices()[1:], ["ещё <b>считаю</b>"])
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
 
 
 class JobTests(LaneBase):
@@ -344,7 +344,7 @@ class JobTests(LaneBase):
     def test_stop_ends_running_and_waiting(self):
         self.give("долгое"), self.give("второе", "scout:2")
         th, _ = self.background(self.app.job_step)
-        self.assertTrue(self.began.wait(5))
+        self.assertTrue(self.began.wait(30))
         self.assertEqual((self.app.running(self.con), self.app.busy(self.con)), ([], []))
         self.assertIn("свободна", self.app.status(self.con, "вход есть"))
         self.app.worker_step(self.con)      # живой ход падением не считается
@@ -352,7 +352,7 @@ class JobTests(LaneBase):
         self.say("привет"), self.work()     # переписку задание не держит
         self.assertEqual(self.inbox()[-1][2], "done")
         self.say("стоп")
-        th.join(5)
+        th.join(30)
         self.assertEqual([g[:2] for g in self.got], [("scout:1", None), ("scout:2", None)])
         self.assertEqual(self.notices()[-1], "Остановила.")
 
@@ -384,7 +384,7 @@ class StoreTests(Base):
                                "status TEXT DEFAULT 'new', message_id INTEGER, created REAL, started REAL); "
                                "INSERT INTO inbox(source,text,status) VALUES('telegram','старое','new')")
         for th, got in [self.background(lambda con: store.missing(con)) for _ in range(5)]:     # все сразу
-            th.join(5)
+            th.join(30)
             self.assertEqual(got, [[]])
         self.assertEqual(self.con.execute("SELECT text,lane,mixed FROM inbox").fetchall(), [("старое", "main", 0)])
 

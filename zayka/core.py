@@ -13,8 +13,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, extend, grants, news, permissions, persona, registry, routines, safe, settings, store, voice
-from .api import Context, Done, NotLoggedIn, Step, ZaykaError
+from .install import mac
+from . import config, extend, grants, news, permissions, persona, registry, routines, safe, settings, spend, store, voice
+from .api import Context, Done, Limit, NotLoggedIn, Step, ZaykaError
 from .telegram import ApiError, Groups, Telegram, closed, honest_links, inert, keyboard, log, plain, split
 
 PAGE = 100           # сообщений за один запрос: шумная группа не должна задерживать команды владельца
@@ -155,7 +156,7 @@ def queue_file(con, path, photo=0, instead=""):
 
 def context(name, cfg, brain, groups=None):
     bot = config.secrets().get("TELEGRAM_BOT_TOKEN", "").partition(":")[0]
-    return Context(bot_id=int(bot) if bot.isdigit() else 0, groups=groups, home=config.home(), config=cfg["modules"].get(name, {}), brain=brain, enqueue=store.enqueue,
+    return Context(bot_id=int(bot) if bot.isdigit() else 0, groups=groups, home=config.home(), config=cfg["modules"].get(name, {}), brain=spend.Named(brain, name), enqueue=store.enqueue,
                    notify=store.notify, log=lambda msg: log(f"{name}: {msg}"),
                    say=lambda text: persona.say(cfg, text), workdir=config.workdir(cfg), send_file=queue_file,
                    send_voice=lambda con, path, instead="": queue_file(con, path, 2, instead),
@@ -322,7 +323,9 @@ class App:
             if word == "/stop" or bare in STOP_WORDS:
                 return self.stop(con)
             if word == "/new":
-                store.put(con, f"session:{self.brain.name}", None)
+                for name in ("claude", "codex", self.brain.name):   # иначе после смены мозга вернулся бы старый разговор
+                    store.put(con, f"session:{name}", None)
+                store.put(con, "carry", None)
                 store.put(con, "epoch", secrets.token_hex(8))
                 store.put(con, "epoch_id", con.execute("SELECT coalesce(max(id),0) FROM inbox").fetchone()[0])
                 store.put(con, "foreign", [])
@@ -412,7 +415,8 @@ class App:
             return [("callback", cb["id"], got[0]), ("decided", mid, got[0])] + ([("update", got[1])] if got[1] else [])
         elif verb == "m":
             answer = registry.button(self.modules, con, data)
-            return [("callback", cb["id"], self.t("outdated") if answer is None else str(answer))] + [("decided", mid, str(answer))] * isinstance(answer, Done)
+            return [("callback", cb["id"], self.t("outdated") if answer is None else str(answer))] + (
+                [("decided", mid, str(answer), *filter(None, [answer.button]))] if isinstance(answer, Done) else [])
         if answer is None:
             return [("callback", cb["id"], self.t("outdated"))]
         return [("callback", cb["id"], answer), ("decided", mid, answer)]
@@ -647,16 +651,18 @@ class App:
         return ("\n\n".join([*blocks, self.t("command", text=text)]) if blocks else text), given
 
     def turn(self, con, turn, iid, source, text, full, session, epoch, given, lane, mid):
-        result, error, buttons, lost, unstarted = None, None, None, False, False
+        result, error, buttons, lost, unstarted, why, trouble = None, None, None, False, False, "", None
         try:
-            result, lost = self.think(turn, source, full, session, lane in ("main", "side"))
+            with spend.on("tasks" if lane == routines.LANE else "scout" if lane == "job" else "talk"):
+                result, lost = self.think(turn, source, full, session, lane in ("main", "side"))
         except NotLoggedIn as e:
-            unstarted = True
+            unstarted, trouble = True, {"kind": "login", "brain": self.brain.name, "at": time.time()}
             error, buttons = self.t("login", brain=self.brain.name, text=short(text), error=e), ["again"]
         except Exception as e:
             log(f"ход {iid}: {type(e).__name__}")
             unstarted = getattr(e, "session_lost", False)
             why = str(e) if isinstance(e, ZaykaError) else self.t("internal", type=type(e).__name__)
+            trouble = {"kind": "limit", "brain": self.brain.name, "at": time.time()} if isinstance(e, Limit) else None
             error, buttons = self.t("failed", error=why, text=short(text)), ["again"] + ["fresh"] * bool(session)
         finally:
             with self.drawing:      # после этого поздний черновик под ответом уже не появится
@@ -671,6 +677,8 @@ class App:
             return
         forwarded = source.endswith("-forwarded")
         with tx(con):
+            if result or trouble:       # для окна приложения: вход и лимит человек чинит сам
+                store.put(con, "trouble", trouble)
             stopped, same = not store.alive(con, turn), store.get(con, "epoch") == epoch
             # Сессию храним и после /stop, но не после /new, нажатого во время хода.
             if result and result.session_id and same and lane == "main":
@@ -697,7 +705,7 @@ class App:
                 con.execute("UPDATE corrections SET given=1 WHERE iid=?", (iid,))
             permissions.cancel(con, turn)
             if lane == routines.LANE and not stopped:
-                routines.finished(con, self.cfg, con.execute("SELECT ext_id FROM inbox WHERE id=?", (iid,)).fetchone()[0], bool(result))
+                routines.finished(con, self.cfg, con.execute("SELECT ext_id FROM inbox WHERE id=?", (iid,)).fetchone()[0], bool(result), why or error or "")
             if lane == routines.LANE and result and routines.quiet(result.text):
                 pass        # само дело велит молчать, когда сказать нечего
             elif not stopped and error:
@@ -782,8 +790,9 @@ class App:
             return
         epoch = store.get(con, "epoch")
         try:
-            got = self.brain.compact(session, system=self.system("telegram"), workdir=config.workdir(self.cfg),
-                                     cancelled=lambda: self.taken(con), keep=self.t("tidy_keep"))
+            with spend.on("talk"):
+                got = self.brain.compact(session, system=self.system("telegram"), workdir=config.workdir(self.cfg),
+                                         cancelled=lambda: self.taken(con), keep=self.t("tidy_keep"))
         except Exception as e:
             from .brains import Cancelled
             if isinstance(e, Cancelled):        # владелец написал: ему отвечает прежний разговор, а уборка подождёт
@@ -944,7 +953,7 @@ class App:
     # ---------- потоки ----------
 
     def steps(self):
-        return [Step("голосовые", self.voice_step, 1), Step("ответы", self.outbox_step, .3),
+        return [Step("приложение", self.app_step, .5), Step("голосовые", self.voice_step, 1), Step("ответы", self.outbox_step, .3),
                 Step("вложения", self.attach_step, .5), Step("напоминания", self.remind_step, 5),
                 Step("умения", lambda con: extend.step(con, self.restart), 2),
                 Step("печатает", self.typing_step, 4), Step("долгая работа", self.nag_step, 30),
@@ -952,7 +961,18 @@ class App:
                 Step("задания", self.job_step, 1, 5), Step("регулярные дела", self.routine_step, 5, 5),
                 Step("уборка", self.tidy_step, 15), Step("черновик", self.draft_step, 1.2),
                 Step("меню", lambda con: settings.menu_step(con, self.cfg, self.tg), 600),
-                Step("новые версии", lambda con: news.step(con, self.cfg), 600), *registry.steps(self.modules)]
+                Step("новые версии", lambda con: news.step(con, self.cfg), 600),
+                Step("приложение для Mac", lambda con: mac.step(con, self.cfg), 5), *registry.steps(self.modules)]
+
+    def app_step(self, con):
+        """Окно на Mac само ходы не останавливает: просит об этом ядро."""
+        if not store.get(con, "app:stop"):
+            return
+        with tx(con):
+            store.put(con, "app:stop", False)
+            actions = self.stop(con)
+        for name, *args in actions:
+            self.act(name, *args)
 
     def restart(self):
         """Закончить работу и запуститься заново. Новые ходы уже не берём."""

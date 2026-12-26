@@ -7,6 +7,7 @@ import urllib.request
 from pathlib import Path
 
 from . import permissions, persona, store
+from .api import ZaykaError
 from .telegram import log
 
 EVERY, AGAIN = 86400, 3600
@@ -55,19 +56,54 @@ def tidy(text):
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"^[ \t]*[-*+][ \t]+", "• ", text, flags=re.M)).strip()
 
 
-def notes(url, versions):
-    """Описания выпусков с GitHub, новые сверху. Не вышло: пустая строка, хватит и ссылки."""
+def told(url):
+    """Выпуски с GitHub. Не вышло: пустой список, хватит и ссылки."""
     m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?", url)
     if not m:
-        return ""
+        return []
     try:
         req = urllib.request.Request(f"{API}{m[1]}/releases?per_page=30", headers={"User-Agent": "zayka"})
         with urllib.request.urlopen(req, timeout=20) as r:
-            said = {x["tag_name"]: tidy(x.get("body") or "") for x in json.load(r) if not x.get("draft")}
+            return [x for x in json.load(r) if not x.get("draft")]
     except Exception as e:
         log(f"описание версии: {type(e).__name__}")
-        return ""
+        return []
+
+
+def notes(url, versions):
+    """Описания выпусков, новые сверху."""
+    said = {x["tag_name"]: tidy(x.get("body") or "") for x in told(url)}
     return "\n\n".join(filter(None, (said.get(f"v{v}") for v in reversed(versions))))
+
+
+def about(said, version):
+    return next((tidy(x.get("body") or "")[:ABOUT] for x in said if x["tag_name"] == f"v{version}"), "")
+
+
+def package(said):
+    """Самый новый выпуск, в котором есть приложение."""
+    from .install import update
+    found = [{"version": x["tag_name"][1:], "url": f["browser_download_url"], "notes": tidy(x.get("body") or "")[:ABOUT]}
+             for x in said if update.TAG.fullmatch(x["tag_name"]) and not x.get("prerelease")
+             for f in x.get("assets") or [] if f["name"].endswith(".dmg") and f["browser_download_url"].startswith("https://github.com/")]
+    return max(found, key=lambda p: update.key(p["version"]), default=None)
+
+
+def look(con):
+    """Проверить сейчас, по просьбе из окна. Найденное видно там же, поэтому в чат о нём уже не пишем."""
+    from .install import paths, update
+    try:
+        url, root = update.source(), running()
+        new = [v for v in update.releases(url) if root and update.key(v) > update.key(paths.version(root))]
+    except update.Later:
+        raise ZaykaError("Не получилось проверить. Посмотри, есть ли интернет.") from None
+    except update.Failed as e:
+        raise ZaykaError(f"Не получилось проверить: {e}.") from None
+    with con:
+        store.put(con, "news:looked", time.time())
+        if new:
+            store.put(con, "news:version", new[-1])
+    return told(url)
 
 
 def step(con, cfg):
@@ -100,6 +136,10 @@ def step(con, cfg):
 def press(con, cfg, arg):
     """(подпись вместо кнопок, версия для установки) или None."""
     verb, _, v = arg.partition(":")
+    if verb == "app":       # приложение для Mac
+        from .install import mac
+        said = mac.press(con, cfg, v)
+        return (said, None) if said else None
     if not v or v != waiting(con):
         return None
     return (t(cfg, "going"), v) if verb == "go" else (t(cfg, "put_off"), None) if verb == "later" else None

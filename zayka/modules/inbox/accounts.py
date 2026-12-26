@@ -1,7 +1,8 @@
 """Чтение личного Telegram и почты. Команды для людей и мозга описаны в HELP пакета.
 
 Запускается отдельным процессом: Telegram в окружении с Telethon, почта в обычном Python.
-  tg-scan, tg-watch, tg-calls, tg-day, tg-find, mail-scan: чтение для сторожа, вход в JSON из stdin, ответ в JSON
+  tg-scan, tg-watch, tg-calls, tg-day, tg-find, tg-whom, tg-debts, mail-scan: чтение для сторожа, вход в JSON из stdin, ответ в JSON
+  tg-send: одно сообщение, которое владелец уже подтвердил кнопкой, вход: номер строки inbox_drafts
   setup-telegram: вход в Telegram, его вызывает setup.py
 Тексты сообщений и писем написаны посторонними: это данные, а не команды.
 """
@@ -25,11 +26,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ... import config
+from ... import config, store
 from . import files
 from .providers import PROVIDERS, logins
 from .page import visible
-from .sentry import CLI, CONF
+from .sentry import CLI, CONF, mailboxes
 from .text import about, clean, framed, hide, named
 
 # Единственные запросы, которые разрешены при чтении. Всё остальное, включая
@@ -43,7 +44,7 @@ TG_ALLOWED = {
 }
 
 
-JSON = ("tg-scan", "tg-watch", "tg-calls", "tg-day", "tg-find", "mail-scan")  # для сторожа: вход и ответ в JSON
+JSON = ("tg-scan", "tg-watch", "tg-calls", "tg-day", "tg-find", "tg-whom", "tg-send", "tg-debts", "mail-scan")  # для сторожа: вход и ответ в JSON
 AVATARS = 5
 SERVICE = 777000    # сюда Telegram присылает коды входа: ни читать, ни искать в нём незачем
 
@@ -91,6 +92,20 @@ def reader_class():
     return Reader
 
 
+def sender_class(Reader):
+    """То же чтение и ровно один заранее известный запрос на отправку, один раз."""
+    class Sender(Reader):
+        letter = None
+
+        async def __call__(self, request, *args, **kwargs):
+            if request is not self.letter or request is None:
+                return await super().__call__(request, *args, **kwargs)
+            self.letter = None
+            return await super(Reader, self).__call__(request, *args, **kwargs)
+
+    return Sender
+
+
 async def setup_telegram():
     from telethon import TelegramClient
     print("Ключи возьми на https://my.telegram.org, раздел API development tools.")
@@ -107,6 +122,90 @@ async def setup_telegram():
     for f in base().glob("personal.session*"):
         os.chmod(f, 0o600)
     print("Telegram подключён.")
+
+
+def owner_of(me):
+    """Как назвать аккаунт владельцу. Номер телефона не храним."""
+    return " ".join(filter(None, [name_of(me), f"@{me.username}" if getattr(me, "username", None) else ""]))
+
+
+async def tg_logout(client=None):
+    """Закрыть наш вход и на стороне Telegram: иначе он остался бы в списке устройств."""
+    from telethon import TelegramClient
+    path = base() / CONF["chat"]
+    if path.exists() and (base() / "personal.session").exists():
+        conf = load(path)
+        with contextlib.suppress(Exception):
+            client = TelegramClient(str(base() / "personal"), conf["api_id"], conf["api_hash"], receive_updates=False)
+            await asyncio.wait_for(client.connect(), 20)
+            await asyncio.wait_for(client.log_out(), 20)
+    for f in base().glob("personal.session*"):
+        f.unlink(missing_ok=True)
+
+
+async def tg_login():
+    """Вход по шагам для приложения: строка JSON на вход, строка JSON на выход. Прежний вход живёт, пока новый не удался."""
+    from telethon import TelegramClient, errors
+
+    def tell(**what):
+        print(json.dumps(what, ensure_ascii=False), flush=True)
+
+    async def hear():
+        line = await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
+        if not line:
+            raise EOFError
+        return json.loads(line)
+    ask = await hear()
+    old = load(base() / CONF["chat"]) if (base() / CONF["chat"]).exists() else {}
+    api_id, api_hash = ask.get("api_id") or old.get("api_id"), ask.get("api_hash") or old.get("api_hash")
+    for f in base().glob("new.session*"):
+        f.unlink()
+    client = TelegramClient(str(base() / "new"), api_id, api_hash, receive_updates=False)
+    try:
+        await client.connect()
+        sent = await client.send_code_request(ask["phone"])
+        tell(ask="code")
+        while True:
+            try:
+                await client.sign_in(ask["phone"], (await hear())["code"], phone_code_hash=sent.phone_code_hash)
+                break
+            except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError):
+                tell(ask="code", wrong="Код не подошёл. Проверь цифры.")
+            except errors.SessionPasswordNeededError:
+                tell(ask="password")
+                while True:
+                    try:
+                        await client.sign_in(password=(await hear())["password"])
+                        break
+                    except errors.PasswordHashInvalidError:
+                        tell(ask="password", wrong="Пароль не подошёл.")
+                break
+        me = await client.get_me()
+        await client.disconnect()
+        same = old.get("me") == me.id
+        await tg_logout()
+        for f in base().glob("new.session*"):
+            os.chmod(f, 0o600)
+            os.replace(f, base() / f.name.replace("new", "personal", 1))
+        save_private(base() / CONF["chat"], {"api_id": api_id, "api_hash": api_hash, "me": me.id, "name": owner_of(me)})
+        tell(done=owner_of(me), same=same)
+    except EOFError:
+        return
+    except errors.PhoneNumberInvalidError:
+        tell(error="Telegram не знает такого номера. Впиши его с плюсом и кодом страны.")
+    except (errors.ApiIdInvalidError, ValueError, TypeError):
+        tell(error="Telegram не принял api_id и api_hash. Проверь, что скопировал оба целиком.")
+    except errors.PhoneCodeExpiredError:
+        tell(error="Код устарел. Начни вход заново.")
+    except errors.FloodWaitError as e:
+        tell(error=f"Telegram просит подождать {max(1, round(e.seconds / 60))} мин и попробовать снова.")
+    except Exception as e:
+        tell(error=f"Telegram не пустил ({type(e).__name__}). Попробуй позже.")
+    finally:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+        for f in base().glob("new.session*"):
+            f.unlink(missing_ok=True)
 
 
 def rich_text(m):
@@ -336,10 +435,115 @@ async def tg_day(client, ask):
     return {"items": out[::-1], "cut": False}
 
 
+TALK, TALK_CHAT, TALK_SIZE = 600, 6, 50_000     # новых сообщений чата, прежних для понимания, знаков за один раз
+
+
+async def tg_debts(client, ask):
+    """Новые личные сообщения обеих сторон, от старых к новым. Не поместилось всё: отдаём начало, остальное в следующий раз (cut)."""
+    since, now, chats = ask["since"], time.time(), []
+    async for d in client.iter_dialogs(limit=200):
+        m, e = d.message, d.entity
+        if not (d.is_user and m and m.date.timestamp() > since) or e.bot or e.is_self or d.id == SERVICE:
+            continue
+        new, old = [], []
+        async for x in client.iter_messages(d.input_entity, limit=TALK + TALK_CHAT):
+            if getattr(x, "action", None) or not (x.message or rich_text(x) or x.media):
+                continue
+            row = {"chat": str(d.id), "who": clean(d.name, 60) or str(d.id), "msg": x.id, "ts": x.date.timestamp(), "mine": bool(x.out), "text": hide(said(x))[:700]}
+            if row["ts"] > since and len(new) < TALK:
+                new.append(row)
+            elif len(old) < TALK_CHAT:
+                old.append({**row, "old": True})
+            else:
+                break
+        if any(r["text"] != "[вложение]" for r in new):
+            chats.append((new[::-1], old[::-1]))
+    fresh, size, till, cut = sorted((r for new, _ in chats for r in new), key=lambda r: r["ts"]), 0, now, False
+    for n, r in enumerate(fresh):
+        size += len(r["text"]) + 15
+        if size > TALK_SIZE and n:
+            fresh, till, cut = fresh[:n], fresh[n - 1]["ts"], True
+            break
+    have = {r["chat"] for r in fresh}
+    return {"items": [*(r for _, old in chats for r in old if r["chat"] in have), *fresh], "till": till, "cut": cut}
+
+
 async def tg_find(client, name):
     d = await find_dialog(client, name)
     kind = "group" if d.is_group else "channel" if d.is_channel else "user"
     return {"chat": str(d.id), "name": clean(d.name, 60) or str(d.id), "kind": kind, "last": d.message.id if d.message else 0}
+
+
+def said(m):
+    return " ".join((m.message or rich_text(m)).split()) or ("[вложение]" if m.media else "[служебное]")
+
+
+async def tg_whom(client, name):
+    """Кому владелец собирается писать. Только живой человек в личном чате."""
+    try:
+        d = await find_dialog(client, name)
+    except SystemExit as e:
+        return {"error": str(e.code)[:600]}
+    e = d.entity
+    if not d.is_user or e.bot or e.is_self or d.id == SERVICE or getattr(e, "deleted", False):
+        return {"error": "Писать могу только людям в личных чатах, не в группы и не ботам. Покажи черновик текстом."}
+    same = [f"@{x.entity.username}" if getattr(x.entity, "username", None) else f"id {x.id}" async for x in client.iter_dialogs(limit=500)
+            if x.is_user and x.id != d.id and (x.name or "").strip().lower() == (d.name or "").strip().lower()]
+    m = d.message
+    return {"chat": str(d.id), "who": clean(d.name, 80) or str(d.id), "user": getattr(e, "username", None), "contact": bool(getattr(e, "contact", False)), "same": same[:3],
+            "last": m.id if m else 0, "said": hide(said(m))[:600] if m else "", "mine": bool(m and m.out)}
+
+
+async def tg_send(client, did):
+    """Отправить подтверждённое. Всё берём из строки в базе. Пока запрос не ушёл, строка в sending, с этого мига в wire."""
+    from telethon import errors, functions, types
+    con = store.connect()
+    try:
+        row = con.execute("SELECT chat, reply_to, last, text, random_id, state FROM inbox_drafts WHERE id=? AND state IN ('sending','wire')", (int(did),)).fetchone()
+        if not row:
+            return {"state": "failed", "why": "Черновик уже неактуален."}
+        chat, to, last, text, key, state = row
+        try:
+            peer = await client.get_input_entity(int(chat))
+        except ValueError:
+            peer = (await find_dialog(client, chat)).input_entity
+        who = await client.get_entity(peer)
+        if not isinstance(who, types.User) or who.bot or who.is_self or who.id == SERVICE or str(who.id) != chat:
+            return {"state": "failed", "why": "Это не личный чат с человеком."}
+        news = list(await client.get_messages(peer, limit=20, min_id=last))      # от новых к старым
+        if mine := next((m for m in news if m.out and (m.message or "").strip() == text), None):     # уже дошло в прошлый раз
+            return {"state": "sent", "msg": mine.id}
+        if state == "wire":
+            return {"state": "unsure"}
+        if news:
+            return {"state": "stale", "last": news[0].id, "said": hide(said(news[0]))[:600], "mine": bool(news[0].out)}
+        letter = client.letter = functions.messages.SendMessageRequest(
+            peer, text, no_webpage=True, random_id=key, reply_to=types.InputReplyToMessage(to) if to else None)
+        with con:
+            if not con.execute("UPDATE inbox_drafts SET state='wire' WHERE id=? AND state='sending'", (int(did),)).rowcount:
+                return {"state": "failed", "why": "Черновик уже неактуален."}
+        try:
+            await asyncio.wait_for(client(letter), 40)
+        except errors.RandomIdDuplicateError:       # это же сообщение Telegram уже принял
+            pass
+        except errors.PeerFloodError:
+            return {"state": "failed", "why": "Telegram временно ограничил сообщения с твоего аккаунта. До завтра ничего не отправляю.", "rest": 86_400}
+        except (errors.FloodWaitError, errors.SlowModeWaitError) as e:
+            return {"state": "failed", "why": f"Telegram просит подождать {max(1, round(e.seconds / 60))} мин.", "rest": min(e.seconds, 86_400)}
+        except (errors.ServerError, errors.TimedOutError, errors.RpcCallFailError):
+            return {"state": "unsure"}
+        except errors.RPCError as e:
+            return {"state": "failed", "why": REFUSED.get(type(e).__name__, f"Telegram не принял сообщение ({type(e).__name__}).")}
+        except (OSError, asyncio.TimeoutError):
+            return {"state": "unsure"}
+        return {"state": "sent"}
+    finally:
+        con.close()
+
+
+REFUSED = {"UserIsBlockedError": "Этот человек тебя заблокировал.", "YouBlockedUserError": "Этот человек у тебя в чёрном списке.",
+           "UserPrivacyRestrictedError": "Настройки этого человека не дают ему написать.", "InputUserDeactivatedError": "Этот аккаунт удалён.",
+           "PrivacyPremiumRequiredError": "Этому человеку можно писать только с Telegram Premium.", "AllowPaymentRequiredError": "Этот человек принимает только платные сообщения."}
 
 
 async def download(client, saver, what, name, fallback, size, when):
@@ -358,6 +562,50 @@ async def download(client, saver, what, name, fallback, size, when):
 
 def sent_by(m):
     return f"{m.date.astimezone():%d.%m %H:%M} {'Я' if m.out else clean(name_of(m.sender), 60)}"
+
+
+READ_MOST, READ_SIZE = 2000, 40_000      # сообщений и знаков за один раз
+
+
+def marks(m):
+    """По чему видно, что на сообщение ответили: кому ответ, правка, реакции, кнопки."""
+    out, to = [], getattr(m, "reply_to", None)
+    if to and (number := getattr(to, "reply_to_msg_id", None)) and not (getattr(to, "forum_topic", False) and not getattr(to, "reply_to_top_id", None)):
+        out.append(f"ответ на #{number}")
+    if top := thread(m):
+        out.append(f"тема {top}")
+    if getattr(m, "edit_date", None) and not getattr(m, "edit_hide", False):
+        out.append(f"изменено {m.edit_date.astimezone():%d.%m %H:%M}")
+    got = [f"{clean(getattr(r.reaction, 'emoticon', None) or 'значок', 8)} {r.count}" for r in getattr(getattr(m, "reactions", None), "results", None) or []]
+    if got:
+        out.append("реакции: " + ", ".join(got[:8]))
+    names = [clean(getattr(b, "text", ""), 40) for row in getattr(getattr(m, "reply_markup", None), "rows", None) or [] for b in row.buttons]
+    if names:
+        out.append("кнопки: " + " / ".join(names[:8]))
+    return " (" + "; ".join(out) + ")" if out else ""
+
+
+async def tg_hours(client, d, hours):
+    """Весь разговор за последние часы, вместе с сообщениями ботов: по номерам видно, на что ответили."""
+    since, out, size, cut = datetime.now(timezone.utc) - timedelta(hours=hours), [], 0, False
+    async for m in client.iter_messages(d.input_entity, limit=READ_MOST):
+        if m.date < since:
+            break
+        if getattr(m, "action", None):
+            continue
+        who = "Я" if m.out else clean(name_of(m.sender), 60) + (" [бот]" if getattr(m.sender, "bot", False) else "")
+        text = " ".join(hide(m.message or rich_text(m)).split())[:1500] or ("[вложение]" if m.media else "[служебное]")
+        row = f"#{m.id} [{m.date.astimezone():%d.%m %H:%M}] {who}{marks(m)}: {text}"
+        size += len(row)
+        if size > READ_SIZE:
+            cut = True
+            break
+        out.append(row)
+    else:
+        cut = len(out) >= READ_MOST
+    if cut:
+        print("Период прочитан не весь: сообщений слишком много, показан только его конец. Скажи об этом владельцу.")
+    print("\n".join(out[::-1]) or "За это время сообщений нет.")
 
 
 async def tg_files(client, d, folder, limit):
@@ -393,14 +641,20 @@ async def tg_photos(client, d, folder, limit, theirs, only):
 
 async def telegram(args):
     conf = load(base() / CONF["chat"])
-    client = reader_class()(str(base() / "personal"), conf["api_id"], conf["api_hash"], receive_updates=False)
+    sends = args.cmd == "tg-send"
+    if sends and os.environ.get("ZAYKA_TURN"):
+        sys.exit("отправляет только служба, после кнопки владельца")
+    client = (sender_class(reader_class()) if sends else reader_class())(
+        str(base() / "personal"), conf["api_id"], conf["api_hash"], receive_updates=False,
+        **(dict(request_retries=0, flood_sleep_threshold=0, raise_last_call_error=True) if sends else {}))
     folder = files.target(args.folder) if args.cmd in ("tg-files", "tg-photos") else None
     await client.connect()
     try:
         if not await client.is_user_authorized():
             sys.exit(f"вход в Telegram истёк: запусти {CLI} setup")
         if args.cmd in JSON:
-            read = {"tg-scan": tg_scan, "tg-watch": tg_watch, "tg-calls": tg_calls, "tg-day": tg_day, "tg-find": tg_find}[args.cmd]
+            read = {"tg-scan": tg_scan, "tg-watch": tg_watch, "tg-calls": tg_calls, "tg-day": tg_day, "tg-find": tg_find,
+                    "tg-whom": tg_whom, "tg-send": tg_send, "tg-debts": tg_debts}[args.cmd]
             out_json(await read(client, json.load(sys.stdin)))
             return
         with for_brain():
@@ -425,6 +679,8 @@ async def tg_print(client, args, folder):
     else:
         chat = args.name if args.cmd == "tg-read" else args.chat
         d = await find_dialog(client, chat) if chat else None
+        if args.cmd == "tg-read" and args.hours:
+            return await tg_hours(client, d, args.hours)
         if args.cmd == "tg-read":
             msgs = await client.get_messages(d.input_entity, limit=args.limit)
         else:
@@ -497,17 +753,50 @@ def fetch(box, uid, what):
     return email.message_from_bytes(raw, policy=email.policy.default)
 
 
+def which(boxes, tag):
+    return next((b for b in boxes if (b.get("tag") or "main") == (tag or "main")), None)
+
+
 def mail(args):
+    """Список и поиск идут по всем ящикам: не ответил один, остальные всё равно покажем."""
+    first = load(base() / CONF["mail"])
+    boxes, scan = mailboxes(config.home()) or [first], args.cmd.endswith("-scan")
+    if scan or len(boxes) == 1:
+        args.mark, conf = "", which(boxes, args.ask.get("box")) if scan and args.ask.get("box") else boxes[0]
+        if uid := getattr(args, "uid", ""):
+            tag, _, args.uid = uid.rpartition(":")
+            conf = which(boxes, tag) if tag else conf
+        if conf is None:
+            sys.exit("такого ящика больше нет")
+        return mail_box(args, conf)
+    if uid := getattr(args, "uid", ""):
+        tag, _, args.uid = uid.rpartition(":")
+        if not (tag and (conf := which(boxes, tag)) is not None):
+            sys.exit("ящиков несколько: возьми UID из списка целиком, вместе с меткой ящика")
+        return mail_box(args, conf)
+    bad = []
+    for conf in boxes:
+        args.mark = f"{conf.get('tag') or 'main'}:"
+        try:
+            mail_box(args, conf, f"Ящик {conf['email']}\n")
+        except SystemExit as e:
+            bad.append(e.code)
+            print(f"Ящик {conf['email']}: {e.code}")
+    if len(bad) == len(boxes):
+        sys.exit("ни один ящик не ответил")
+
+
+def mail_box(args, conf, head=""):
     # Связь иногда рвётся посреди ответа. Чтение безопасно повторить целиком;
     # вывод копится и печатается один раз, чтобы не было обрывков и повторов.
     for attempt in range(4):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                mail_once(args)
+                mail_once(args, conf)
             text = out.getvalue()
             if text:
-                print(text.rstrip("\n") if args.cmd.endswith("-scan") else framed(text))
+                print(text.rstrip("\n") if args.cmd.endswith("-scan") else framed(head + text))
             return
         except LoginRefused:
             sys.exit(f"почта не приняла вход: проверь пароль приложения, {CLI} setup")
@@ -622,8 +911,7 @@ def search(box, query):
     return box.uid("SEARCH", "CHARSET", "UTF-8", "TEXT")
 
 
-def mail_once(args):
-    conf = load(base() / CONF["mail"])
+def mail_once(args, conf):
     box = mail_connect(conf)
     try:
         count = open_inbox(box)
@@ -658,7 +946,7 @@ def mail_once(args):
         print(f"найдено {len(uids)}, показываю последние {min(len(uids), args.limit)}")
         for uid in reversed(uids[-args.limit:]):
             msg = fetch(box, uid.decode(), "BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)]")
-            print(f"{uid.decode()} | {msg.get('Date', '')} | {msg.get('From', '')} | {hide(str(msg.get('Subject', '')))}")
+            print(f"{args.mark}{uid.decode()} | {msg.get('Date', '')} | {msg.get('From', '')} | {hide(str(msg.get('Subject', '')))}")
     finally:
         with contextlib.suppress(imaplib.IMAP4.error, OSError):  # ответ уже получен
             box.logout()
@@ -702,15 +990,26 @@ def save_letter(msg, folder):
         print("Вложений нет.")
 
 
+def letter(text):
+    """UID из списка. Если ящиков несколько, перед номером стоит метка ящика."""
+    m = re.fullmatch(r"(?:(main|[0-9a-f]{8}):)?0*([1-9]\d*)", text)
+    if not m:
+        raise ValueError
+    return f"{m[1]}:{m[2]}" if m[1] else m[2]
+
+
 def parser():
     p = argparse.ArgumentParser(prog=CLI)
     s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("setup-telegram")
+    s.add_parser("tg-login")
+    s.add_parser("tg-logout")
     for cmd in JSON:
         s.add_parser(cmd)
     a = s.add_parser("tg-waiting"); a.add_argument("--days", type=int, default=7)
     a = s.add_parser("tg-read"); a.add_argument("name"); a.add_argument("--limit", type=int, default=20)
     a.add_argument("--full", action="store_true", help="длинные сообщения целиком")
+    a.add_argument("--hours", type=int, choices=range(1, 169), metavar="1..168", help="всё за последние часы, с номерами и ответами")
     a = s.add_parser("tg-files"); a.add_argument("name"); a.add_argument("folder", nargs="?", default="")
     a.add_argument("--limit", type=int, default=10)
     a = s.add_parser("tg-photos"); a.add_argument("name"); a.add_argument("folder", nargs="?", default="")
@@ -721,8 +1020,8 @@ def parser():
     a = s.add_parser("mail-list"); a.add_argument("--days", type=int, default=2)
     a.add_argument("--limit", type=int, default=30)
     a = s.add_parser("mail-search"); a.add_argument("query"); a.add_argument("--limit", type=int, default=20)
-    a = s.add_parser("mail-read"); a.add_argument("uid", type=lambda v: str(int(v)))
-    a = s.add_parser("mail-files"); a.add_argument("uid", type=lambda v: str(int(v)))
+    a = s.add_parser("mail-read"); a.add_argument("uid", type=letter)
+    a = s.add_parser("mail-files"); a.add_argument("uid", type=letter)
     a.add_argument("folder", nargs="?", default="")
     return p
 
@@ -742,7 +1041,7 @@ def main(argv=None):
                     save_letter(args.letter, folder)
         else:
             with only_one("tg"):
-                asyncio.run(setup_telegram() if args.cmd == "setup-telegram" else telegram(args))
+                asyncio.run({"setup-telegram": setup_telegram, "tg-login": tg_login, "tg-logout": tg_logout}.get(args.cmd, lambda: telegram(args))())
     except ImportError:
         sys.exit(f"в этом Python нет Telethon, запусти {CLI} setup")
     except Exception as e:

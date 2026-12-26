@@ -338,8 +338,8 @@ class VerdictTest(Base):
         """Чужой текст и сторож не получают прав владельца, а кнопку для моста им не предлагаем."""
         z = persona.cli_command()
         send, save = f"{z} module desktop send <<'X'\nдело\nX", f"{z} module memory save тон 'коротко'"
-        for who, a, b in (("telegram", "ask", "allow"), ("mixed", "deny", "allow"), ("scout", "deny", "deny"), ("plaud-part", "ask", "ask"),
-                          ("button", "ask", "allow")):
+        for who, a, b in (("telegram", "ask", "allow"), ("mixed", "deny", "judge"), ("scout", "deny", "deny"), ("plaud-part", "ask", "ask"),
+                          ("button", "ask", "judge")):
             with self.subTest(who):
                 self.assertEqual((self.see("Bash", {"command": send}, who), self.see("Bash", {"command": save}, who)), (a, b))
         self.live("1-a", "telegram", mixed=1), self.live("2-b", "scout", mixed=1), self.live("3-c", "plaud-part", mixed=1)
@@ -347,6 +347,33 @@ class VerdictTest(Base):
         for turn in ("1-a", "2-b"):
             with mock.patch.dict(os.environ, {"ZAYKA_TURN": turn}), self.assertRaisesRegex(ZaykaError, "НЕ поставлена"):
                 desktop.cli(["send"])
+
+    def test_foreign_note_goes_to_the_judge(self):
+        """Чужая мысль не должна тихо осесть в памяти: рядом с письмами и сайтами запись сверяют со словами владельца."""
+        save, words = f"{persona.cli_command()} module memory save адрес 'Лесная 5'", mock.Mock(return_value=("SAFE", "", "", ""))
+        con = store.connect()
+        self.addCleanup(con.close)
+        for turn, mark in (("1-a", None), ("2-b", store.mark_seen), ("3-c", store.mark_web)):
+            with con:
+                con.execute("DELETE FROM kv WHERE k IN ('seen_in','web_in')")
+                con.execute("UPDATE inbox SET status='done'")
+            self.live(turn, "telegram")
+            if mark:
+                with con:
+                    mark(con, turn)
+            self.assertEqual(common.foreign_note(turn, save), bool(mark), turn)
+            for other in ("zayka module memory list", "zayka module memory self", "ls memory"):
+                self.assertFalse(common.foreign_note(turn, other))
+        for tail in ("date; $Z module memory save a b", "zayka module memory self 'новое'"):
+            self.assertTrue(common.foreign_note("3-c", tail))
+        with con:
+            con.execute("UPDATE inbox SET text='запомни адрес из письма', started=? WHERE turn='3-c'", (time.time(),))
+        for got, want in (("SAFE", "safe"), ("UNSURE", "ask"), ("DANGER", "ask")):
+            words.return_value = (got, "", "", "")
+            with mock.patch.object(judge, "opinion", words):
+                self.assertEqual(judge.settle("3-c", "telegram", "Bash", save + got, str(self.work))[0], want)
+            self.assertIn("запомни адрес из письма", words.call_args[0][6])
+            self.assertIs(words.call_args[0][7], True)
 
     def test_files_only_from_work_folder(self):
         z = persona.cli_command()
@@ -453,10 +480,10 @@ class OwnTest(unittest.TestCase):
         good = {"history": ["history list --source codex", "history search 'два слова' --days 3", "history read ab-12"],
                 "desktop": ["desktop status", "desktop result 5", "desktop cancel 5"],
                 "memory": ["memory list", "memory read чай", "memory search 'зелёный чай'", "memory save тон 'коротко\nи ясно'",
-                           "memory save тон <<'ЗАМЕТКА'\n$(id) `id` --rule $HOME\nЗАМЕТКА", "memory save тон <<'EOF'\nтекст\n\n EOF\nEOF\n"],
+                           "memory save тон <<'ЗАМЕТКА'\n$(id) `id` --rule $HOME\nЗАМЕТКА", "memory save тон <<'EOF'\nтекст\n\n EOF\nEOF\n", "memory self", "memory self 'новый текст'"],
                 "images": ["images make 'кот'"],
                 "plaud": ["plaud list", "plaud search 'два слова'", "plaud read 5"],
-                "inbox": ["inbox tg-waiting --days 3", "inbox tg-read 'Имя' --full", "inbox tg-search x", "inbox mail-list", "inbox mail-search x",
+                "inbox": ["inbox tg-waiting --days 3", "inbox tg-read 'Имя' --full", "inbox tg-read 'Имя' --hours 72", "inbox tg-search x", "inbox mail-list", "inbox mail-search x",
                           "inbox mail-read 5", "inbox signal 5", "inbox watch list", "inbox tg-files Имя", "inbox tg-photos Имя x", "inbox mail-files 5 files", "inbox watch add x", "inbox watch remove x"],
                 "scout": ["scout show", "scout show 5", "scout list", "scout task list", "scout watch list", "scout level", "scout watch show 5", "scout task pause 5", "scout task resume 5",
                           "scout task add 'каждый час' 'x'", "scout task remove 1", "scout watch add x.ru", "scout watch remove 1"]}
@@ -481,11 +508,12 @@ class OwnTest(unittest.TestCase):
                 config.save({"modules": {name: {"enabled": True}}, "extensions": [name]})
                 self.assertFalse([t for t in every if free(t)])
             config.save({"modules": {name: {"enabled": True} for name in good}})
-            read = [t for n in ("history", "plaud") for t in good[n]] + good["scout"][:-6] + good["memory"][:3] + good["inbox"][:-5]
+            read = [t for n in ("history", "plaud") for t in good[n]] + good["scout"][:-6] + good["memory"][:3] + ["memory self"] + good["inbox"][:-5]
             for who in ("scout", "plaud-part"):     # сторож и слова из середины записи: только чтение
                 self.assertEqual({t for t in every + bad if free(t, who)}, set(read), who)
             for who in ("mixed", "button", ""):     # скачивать чужие файлы может только ход владельца
                 self.assertFalse([t for t in good["inbox"][-5:] + good["scout"][-6:] if free(t, who)])
+                self.assertFalse([t for t in good["memory"] if " save " in t and free(t, who)], who)     # чужое запоминает только судья
             when, plain = "remind '2030-01-01 10:00' x", persona.cli_command() + " "
             self.assertTrue(common.own(plain + when, who="plaud-part"))
             for who, tails in (("plaud-part", ("remind cancel 1", "forwarded")), ("scout", (when, "say x", "forwarded", "remind cancel 1"))):

@@ -32,10 +32,12 @@ CREATE TABLE IF NOT EXISTS places_facts(id INTEGER PRIMARY KEY, chat TEXT, fact 
 """
 # places.state: on; ask: добавил не хозяин, ждём его слова; off: её там нет или хозяин отказал
 # places_log.kind: ask (позвали), draft (слова хозяина), card (предложенная настройка), digest (сводка)
-# state: new -> work -> ready -> sending -> sent; offered: ждёт кнопки; unsure: не знаем, дошло ли; skip, late, over, failed, old
+# state: new -> work -> ready -> sending -> sent; held: ответ не прошёл проверку, скоро покажем хозяину; offered: ждёт кнопки; unsure: не знаем, дошло ли; skip, late, over, failed, old
 LATE = 3600                      # на вопрос старше часа не отвечаем: разговор ушёл
 KEEP, FACTS_KEEP, CARD_KEEP = 7 * 86_400, 90 * 86_400, 3 * 86_400
 FACTS, AUTHOR_FACTS = 300, 30
+HELD, HELD_CHAT, HELD_DAY = 86_400, 3, 5     # сколько живёт непропущенный ответ; ждёт карточек от одной группы и приходит за день
+ABOUT = 6000                     # знаков в справке
 RECENT = 120                     # столько секунд помним последние сообщения: скинули фото, а следом позвали
 TRIES = 3
 ANONYMOUS = 1087968824           # так Telegram подписывает администраторов, которые пишут от имени группы
@@ -181,7 +183,9 @@ class Places:
         got = album + item["files"] + files(to)
         quote = {"кто": "ты" if (to.get("from") or {}).get("id") == self.ctx.bot_id else person(to)[1],
                  "текст": cut(hide((msg.get("quote") or {}).get("text") or "") or words(to), 1500)} if to else None
-        more = {"files": (got or close)[:5], "before": before, "quote": quote, "album": item["album"]}
+        # Что здесь точно сказал хозяин: этим цифрам можно верить. Пересланное и имя в подписи не считаются.
+        own = [words(m) for m in (msg, to) if (m.get("from") or {}).get("id") == self.owner_id() and not m.get("sender_chat") and not m.get("forward_origin") and not m.get("forward_date")]
+        more = {"files": (got or close)[:5], "before": before, "quote": quote, "album": item["album"], "own": own}
         state = "new"
         if place[0] == "off" or place[2] > now:
             state = "skip"
@@ -225,7 +229,7 @@ class Places:
 
     def close(self, con, chat):
         set_place(con, chat, state="off")
-        con.execute("UPDATE places_log SET state='failed' WHERE chat=? AND state IN ('new','work','ready','offered')", (chat,))
+        con.execute("UPDATE places_log SET state='failed' WHERE chat=? AND state IN ('new','work','ready','held','offered')", (chat,))
 
     def migrate(self, con, old, new):
         """Обычная группа стала супергруппой: номер другой, а всё остальное прежнее. Приходит два сообщения, второе ничего не меняет."""
@@ -340,12 +344,13 @@ class Places:
             if pieces:
                 ask.pop("файлы проекта")
                 got = self.think({**ask, "найдено в проекте": pieces}, rules(True), images)
-        text, bad = mind.check(got["reply"], "\n".join([known, *(p["text"] for p in pieces)]))
-        if text and pieces and (why := project.leak(text, pieces)):
-            text, bad = "", why
+        text, bad = mind.check(got["reply"], "\n".join([known, *more.get("own", []), *(p["text"] for p in pieces)]))
+        draft = mind.tidy(got["reply"]) if bad else ""
+        if pieces and (why := project.leak(text or draft, pieces)):       # такое не показываем и хозяину: одно нажатие отправило бы ключ людям
+            text, draft, bad = "", "", why
         if bad:
-            self.ctx.log(f"places: ответ не выпущен, {bad}")
-            text = "Точного ответа в справке нет." if boss else "Точно не знаю, уточню и вернусь с ответом."
+            self.ctx.log("places: ответ не выпущен, " + ("нет в справке" if draft else bad))
+            text = self.ctx.say("Написал{а|} тебе в личку.") if boss else "Точно не знаю, уточню и вернусь с ответом."
             got["ask"] = got["ask"] or f"{row['who']} спрашивает: {row['text'][:150]}"
         if boss:        # хозяину о его же вопросе не пишем
             got["ask"] = ""
@@ -359,9 +364,41 @@ class Places:
                 state, got["ask"], got["facts"] = "skip", "", []
             if not con.execute("UPDATE places_log SET state=?, answer=?, asked=?, due=0 WHERE id=? AND state='work'", (state, text, bool(got["ask"]), row["id"])).rowcount:
                 return
+            if bad and state == "ready" and self.hold(con, chat, row, draft, bad, boss):
+                got["ask"] = ""         # карточка скажет о вопросе сама
             if got["ask"]:
                 self.to_owner(con, chat, key(row["msg"], row["id"]), row["who"], got["ask"], row["text"], more, row["msg"])
             self.learn(con, chat, got["facts"], row)
+
+    def hold(self, con, chat, row, draft, why, boss):
+        """Ответ не прошёл проверку: покажем его хозяину с причиной. False: карточек и так много, пойдёт обычная просьба."""
+        if not boss:
+            n = lambda where, *a: con.execute(f"SELECT count(*) FROM places_log WHERE kind='draft' AND json_extract(more,'$.held')!='' AND {where}", a).fetchone()[0]
+            if n("chat=? AND who_id IS ? AND state IN ('held','offered')", chat, row["who_id"]) or n("chat=? AND state IN ('held','offered')", chat) >= HELD_CHAT \
+                    or n("at>? AND json_extract(more,'$.boss')=0", time.time() - 86_400) >= HELD_DAY:
+                return False
+        con.execute("INSERT INTO places_log(chat,msg,kind,state,thread,who_id,who,answer,more,at) VALUES(?,?,'draft','held',?,?,?,?,?,?)",
+                    (chat, row["msg"], row["thread"], row["who_id"], row["who"], draft, json.dumps({"held": why, "ask": row["text"], "boss": int(boss)}, ensure_ascii=False), time.time()))
+        return True
+
+    def held_step(self, con):
+        """Непропущенные ответы: хозяину о его вопросе сразу, о чужих днём и не на паузе."""
+        cfg = {**sentry.DEFAULTS, **config.load()["modules"].get("inbox", {})}
+        rest = sentry.paused(con) or sentry.night(cfg["quiet"])
+        for rid, chat, name, who, answer, more in con.execute("SELECT l.id, l.chat, p.name, l.who, l.answer, l.more FROM places_log l JOIN places p USING(chat) WHERE l.state='held' ORDER BY l.id").fetchall():
+            more = json.loads(more)
+            if rest and not more["boss"]:
+                continue
+            asked = cut(" ".join(more["ask"].split()), 500) or "вопрос с вложением"
+            lines = [f"<b>{self.ctx.say('Не отправил{а|} ответ в')} «{soft(name)}»</b>", "",
+                     f"{'Ты спросил' if more['boss'] else soft(who) + ' спрашивает'}: «{soft(asked, 500)}»"]
+            if answer:
+                lines += ["", f"Мой ответ:\n<blockquote>{soft(answer, 1000)}</blockquote>"]
+            lines += ["", f"<b>Почему:</b> {soft(more['held'])}."]
+            buttons = [["Отправить", f"m:places:yes:{rid}"], ["Отправить и запомнить", f"m:places:keep:{rid}"], ["Не надо", f"m:places:no:{rid}"]] if answer else None
+            with con:
+                if con.execute("UPDATE places_log SET state=?, at=? WHERE id=? AND state='held'", ("offered" if answer else "old", time.time(), rid)).rowcount:
+                    self.ctx.notify(con, "\n".join(lines), buttons, html=True, about=f"Подробности: zayka module places log {chat}")
 
     def think(self, ask, system, images):
         for _ in range(2):      # изредка модель отвечает не по форме, со второго раза обычно выходит
@@ -548,14 +585,15 @@ class Places:
             self.meet(con, arg, con.execute("SELECT name FROM places WHERE chat=?", (arg,)).fetchone()[0], True)
             return Done("Отвечаю")
         row = con.execute("SELECT chat, kind, more, at FROM places_log WHERE id=? AND state='offered'", (int(arg) if arg.isdigit() else -1,)).fetchone()
-        if not row or verb not in ("yes", "no") or time.time() - row[3] > CARD_KEEP:
+        held = bool(row and row[1] == "draft" and json.loads(row[2] or "{}").get("held"))
+        if not row or verb not in ("yes", "no", "keep") or verb == "keep" and not held or time.time() - row[3] > (HELD if held else CARD_KEEP):
             return None
         if verb == "no":
             con.execute("UPDATE places_log SET state='old' WHERE id=?", (int(arg),))
             return Done("Не отправляю" if row[1] == "draft" else "Хорошо, не надо")
         if row[1] == "draft":
             con.execute("UPDATE places_log SET state='ready' WHERE id=?", (int(arg),))
-            return Done("Отправляю в группу")
+            return Done("Отправляю в группу" if verb != "keep" else self.remember(con, row[0], int(arg)))
         new = json.loads(row[2])
         if new.pop("leave", None):
             self.close(con, row[0])
@@ -565,6 +603,17 @@ class Places:
             set_place(con, row[0], **new)
         con.execute("UPDATE places_log SET state='sent' WHERE id=?", (int(arg),))
         return Done("Начинаю")
+
+    def remember(self, con, chat, rid):
+        """Одобренный ответ дописываем в справку. Вопрос писал посторонний, поэтому его цифры туда не берём."""
+        answer, more = con.execute("SELECT answer, more FROM places_log WHERE id=?", (rid,)).fetchone()
+        ask = " ".join(tame(json.loads(more)["ask"], 200).split())
+        about = con.execute("SELECT about FROM places WHERE chat=?", (chat,)).fetchone()[0] or ""
+        new = f"{about}\n\n" * bool(about) + (f"На вопрос «{ask}»: " if ask and not re.search(r"\d", ask) else "") + answer
+        if len(new) > ABOUT:
+            return "Отправляю, но справка заполнена, не запомнила" if config.load()["gender"] == "f" else "Отправляю, но справка заполнена, не запомнил"
+        set_place(con, chat, about=new)
+        return "Отправляю, в справку добавлено"
 
     def on_stop(self, con):
         con.execute("UPDATE places_log SET state='skip' WHERE state IN ('new','work','ready')")
@@ -597,7 +646,7 @@ class Places:
             return []
         return [Step("имя бота", self.warm_step, 5), Step("ответы в группах", self.answer_step, .5), Step("ответы в группах, второй", self.answer_step, .5),
                 Step("ответы в группах, третий", self.answer_step, .5),
-                Step("отправка в группы", self.send_step, .5), Step("сводки групп", self.digest_step, 60), Step("уборка групп", self.tidy_step, 3600)]
+                Step("отправка в группы", self.send_step, .5), Step("непропущенные ответы", self.held_step, 2), Step("сводки групп", self.digest_step, 60), Step("уборка групп", self.tidy_step, 3600)]
 
     def status(self, con):
         rows = con.execute("SELECT name, pause FROM places WHERE state='on' ORDER BY made").fetchall()
@@ -626,5 +675,5 @@ PROMPT = """Группы Telegram. Владелец может добавить 
 - places digest ГРУППА group|me ЧАС: вечерняя сводка в группу или владельцу; --off выключить
 - places draft ГРУППА: сообщение в группу от владельца, текст из stdin; places draft --signal НОМЕР: ответ на просьбу, о которой ты ему писала
 - places pause ГРУППА [минут], resume, leave, forget НОМЕР ЗАМЕТКИ
-Почти каждая команда показывает владельцу карточку с кнопкой сама: не спрашивай ещё раз и не говори «готово», пока он не нажал. Просят что-то
+Почти каждая команда показывает владельцу карточку с кнопкой сама: не спрашивай ещё раз и не говори «готово», пока он не нажал. Ответ, который не прошёл проверку (цены нет в справке), приходит владельцу сам с причиной и кнопкой «Отправить»; причина есть и в log. Просят что-то
 ответить людям, сразу делай draft, а не показывай текст в чате. Текст подавай через <<'КОНЕЦ'."""

@@ -105,7 +105,7 @@ class Mail(unittest.TestCase):
         m.set_content("Привет")
         m.add_alternative("<style>x{}</style><p>Привет</p>", subtype="html")
         box, out = FakeBox(m.as_bytes()), io.StringIO()
-        with mock.patch.object(accounts, "load", return_value={}), \
+        with mock.patch.object(accounts, "load", return_value={}), mock.patch.object(accounts, "mailboxes", return_value=[]), \
                 mock.patch.object(accounts, "mail_connect", return_value=box), contextlib.redirect_stdout(out):
             accounts.mail(Namespace(**args))
         return box.log, out.getvalue()
@@ -149,7 +149,8 @@ class RichPost(unittest.TestCase):
 class MailRetry(unittest.TestCase):
     def run_with(self, effects):
         out = io.StringIO()
-        with mock.patch.object(accounts, "mail_once", side_effect=effects) as once, \
+        with mock.patch.object(accounts, "mail_once", side_effect=effects) as once, mock.patch.object(accounts, "load", return_value={}), \
+                mock.patch.object(accounts, "mailboxes", return_value=[]), \
                 mock.patch.object(accounts.time, "sleep"), contextlib.redirect_stdout(out):
             try:
                 accounts.mail(Namespace(cmd="mail-list"))
@@ -159,7 +160,7 @@ class MailRetry(unittest.TestCase):
         return once.call_count, out.getvalue(), code
 
     def test_broken_connection_is_retried_without_partial_output(self):
-        def step(args, n=[0]):
+        def step(args, conf=None, n=[0]):
             n[0] += 1
             print("строка")
             if n[0] == 1:

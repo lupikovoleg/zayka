@@ -10,12 +10,13 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
-from ..api import NotLoggedIn, Result, ZaykaError
-from .. import config, persona, store
-from . import common
+from ..api import Limit, NotLoggedIn, Result, ZaykaError
+from .. import config, persona, spend, store
+from . import common, links
 
 HOOK_TIMEOUT = 3720      # владелец отвечает до часа, хук должен дождаться
 GAP = "\u200b"           # невидимый пробел
@@ -45,6 +46,13 @@ def tokens(d: dict) -> int:
     return sum(v for k, v in (d.get("usage") or {}).items() if k.endswith("_tokens") and isinstance(v, int))
 
 
+def parts(u: dict) -> dict:
+    """Расход словами API. Чтение из кеша отдельно: оно во много раз дешевле."""
+    return {"input": u.get("input_tokens"), "cache_write": u.get("cache_creation_input_tokens"), "cache_read": u.get("cache_read_input_tokens"), "output": u.get("output_tokens")}
+
+
+LIST = 20           # сколько ждать список моделей: старый Claude Code на такой вопрос молчит
+ALIASES = ("opus", "sonnet", "haiku")
 STREAM = ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
 FULL = 400_000      # чуть раньше этого размера Claude сожмёт разговор сам, даже посреди работы. Обычно раньше успевает уборка в паузе
 
@@ -63,6 +71,7 @@ class Watch:
     """Поток событий хода: чем занят, что уже написано и сколько занимает разговор."""
     def __init__(self, progress=None):
         self.progress, self.text, self.context, self.compacted = progress or (lambda *a: None), "", 0, False
+        self.end, self.calls, self.now = None, {}, ""       # итог хода; {номер ответа: (модель, расход)}, если итога не будет
 
     def __call__(self, line: str) -> bool:
         """Правда, если строка нужна и после хода."""
@@ -71,13 +80,26 @@ class Watch:
         except ValueError:
             return True
         if not isinstance(d, dict) or d.get("type") in (None, "result"):
+            self.end = d if isinstance(d, dict) else self.end
             return True
         try:
+            self.count(d)
             if not d.get("parent_tool_use_id"):      # помощники внутри хода говорят не с владельцем
                 self.see(d)
         except (AttributeError, KeyError, TypeError):
             pass
         return False
+
+    def count(self, d: dict):
+        """Ход могут остановить до итога, а токены уже потрачены."""
+        e = d.get("event") or {}
+        if e.get("type") == "message_delta" and self.now in self.calls:
+            self.calls[self.now][1].update({k: v for k, v in (e.get("usage") or {}).items() if v})
+        m = e.get("message") if e.get("type") == "message_start" else d.get("message") if d["type"] == "assistant" else None
+        if m and m.get("id") and isinstance(m.get("usage"), dict):
+            self.calls.setdefault(m["id"], (m.get("model") or "", dict(m["usage"])))
+            if e:
+                self.now = m["id"]
 
     def see(self, d: dict):
         if d["type"] == "stream_event":
@@ -139,6 +161,8 @@ class Claude:
             env["ANTHROPIC_API_KEY"] = self.secret("ANTHROPIC_API_KEY")
         elif self.auth == "gateway":
             env.update(ANTHROPIC_BASE_URL=self.secret("GATEWAY_URL"), ANTHROPIC_AUTH_TOKEN=self.secret("GATEWAY_TOKEN"))
+            if "/" in (own := self.cfg.get("model") or ""):     # имя чужого каталога: коротких имён Claude там может не быть
+                env.update({f"ANTHROPIC_DEFAULT_{a.upper()}_MODEL": own for a in ALIASES})
         return env
 
     def secret(self, name: str) -> str:
@@ -215,7 +239,30 @@ class Claude:
                        for pid, row in common.tree([p.pid]).items() if pid != p.pid)
         with private(system) as path:       # аргументы видны всем программам этого компьютера, файл нет
             p = common.spawn(cmd + ["--append-system-prompt-file", path], workdir, env)
-            return *common.communicate(p, text, cancelled, limit or common.turn_limit(), waiting, alive=not limit, line=watch), p
+            try:
+                return *common.communicate(p, text, cancelled, limit or common.turn_limit(), waiting, alive=not limit, line=watch), p
+            finally:
+                self.paid(watch.end, watch, bool(session_id))
+
+    def paid(self, d: dict | None, watch=None, resumed=False):
+        """Записать расход одного запуска. modelUsage у продолженного разговора включает всё прошлое, поэтому складывать его нельзя."""
+        d, used = d or {}, {}
+        rows = d.get("model_usage_since_last_result") or (not resumed and d.get("modelUsage")) or {}
+        if isinstance(rows, dict):
+            for m, u in rows.items():
+                known = self.auth == "api_key" and u.get("costBasis") in ("list", "managed")
+                used[m] = {"input": u.get("inputTokens"), "cache_write": u.get("cacheCreationInputTokens"), "cache_read": u.get("cacheReadInputTokens"),
+                           "output": u.get("outputTokens"), "usd": u.get("costUSD") if known else None}
+        if not used:
+            calls = list(watch.calls.values()) if watch else []
+            whole = parts(d.get("usage") or {})
+            if any(whole.values()):
+                calls = [(calls[-1][0] if calls else self.cfg.get("model") or "", d["usage"])]
+            for m, u in calls:
+                have = used.setdefault(m, dict.fromkeys(spend.KINDS, 0))
+                for k, v in parts(u).items():
+                    have[k] += v or 0
+        spend.add(self.name, self.auth, used, bool(d) and not d.get("is_error"))
 
     def think(self, text, *, system, timeout=180, images=()) -> Result:
         # Claude Code сам вставляет в запрос файл, названный как @путь, даже без инструментов: проверено.
@@ -231,7 +278,9 @@ class Claude:
             p = common.spawn(self.command(self.cfg.get("think_model") or self.cfg.get("model"), *how) + [
                 "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
                 "--no-session-persistence", "--system-prompt-file", path], d, env)
-            got = self.parse(p, *common.communicate(p, text, lambda: False, timeout, line=watch))
+            out, err = common.communicate(p, text, lambda: False, timeout, line=watch)
+            self.paid(ending(out))
+            got = self.parse(p, out, err)
         return Result(got.text.replace("@" + GAP, "@"), None, got.tokens)
 
     def parse(self, p, out: str, err: str) -> Result:
@@ -246,13 +295,60 @@ class Claude:
             if status == 401 or kind in ("no_credential", "authentication_error"):
                 raise NotLoggedIn({"login": "Claude Code не вошёл в аккаунт. В терминале: claude auth login",
                                    "api_key": "Claude не принял ключ API.",
-                                   "gateway": "Шлюз не принял токен."}[self.auth])
+                                   "gateway": links.REFUSED}[self.auth])
             codes = [str(c) for c in (status, kind, d.get("terminal_reason"), d.get("subtype"))
                      if c and c != "success" and re.fullmatch(r"\w{1,50}", str(c))]
+            if status == 404 and self.auth == "gateway":
+                raise ZaykaError(links.UNKNOWN)
+            if status == 429 or kind == "rate_limit_error":
+                raise Limit(f"У Claude кончился лимит, или он просит подождать ({', '.join(codes)}).")
             raise ZaykaError(f"Claude: ошибка ({', '.join(codes) or f'код выхода {p.returncode}'}).")
         if not isinstance(d.get("result"), str):
             raise ZaykaError("Claude: в ответе нет текста.")
         return Result(d["result"], d.get("session_id"), tokens(d))
+
+    def models(self) -> dict:
+        """Какие модели есть и какая работает, когда своей не выбрали. Запроса к модели при этом нет.
+        Способ в документации Claude Code не описан, поэтому при любом сбое остаются короткие имена."""
+        rows, more, bare = [], [], Claude({**self.cfg, "model": ""}, self.secrets)
+        if self.auth == "gateway":
+            more = links.listed(self.secret("GATEWAY_URL") + "/v1", self.secret("GATEWAY_TOKEN"))
+        with contextlib.suppress(ZaykaError, OSError, ValueError, KeyError, TypeError, AttributeError), tempfile.TemporaryDirectory(prefix="zayka-models-") as d:
+            p = common.spawn(self.command(None, ("--input-format", "stream-json", "--output-format", "stream-json", "--verbose")) + [
+                "--no-session-persistence", "--setting-sources", self.cfg.get("setting_sources") or "", "--strict-mcp-config"], d, bare.env(), subprocess.DEVNULL)
+            late = threading.Timer(LIST, common.stop, [p])
+            late.start()
+            try:
+                p.stdin.write(json.dumps({"type": "control_request", "request_id": "1", "request": {"subtype": "initialize"}}) + "\n")
+                p.stdin.flush()
+                for line in p.stdout:
+                    m = json.loads(line)
+                    if m.get("type") == "control_response":
+                        rows = [{"id": str(r["value"]), "title": str(r.get("displayName") or r["value"]), "real": str(r.get("resolvedModel") or "")}
+                                for r in m["response"]["response"]["models"]]
+                        break
+            finally:
+                late.cancel()
+                common.stop(p)
+        if any("/" in m["id"] for m in more):      # каталог чужих имён: короткие имена Claude сервис может не знать
+            return {"now": "", "models": [{**m, "real": ""} for m in more]}
+        now = next((r["real"] for r in rows if r["id"] == "default"), "")
+        rows = [r for r in rows if r["id"] != "default"] or [{"id": a, "title": a.capitalize(), "real": ""} for a in ALIASES]
+        have = {r["id"] for r in rows}
+        return {"now": now, "models": rows + [{**m, "real": ""} for m in more if m["id"] not in have]}
+
+    def probe(self, model: str | None = None) -> None:
+        """Настоящий короткий ход: принял ли сервис ключ, есть ли модель и умеет ли она открывать файлы. Кроме этой папки ей ничего не видно."""
+        with links.riddle() as (d, word, ask):
+            p = common.spawn(self.command(model or self.cfg.get("model")) + [
+                "--tools", "Read", "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
+                "--no-session-persistence", "--max-turns", "3"], d, {**self.env(), "CLAUDE_CODE_MAX_RETRIES": "0"})
+            out, err = common.communicate(p, ask, lambda: False, links.WAIT)
+            with spend.on("setup"):
+                self.paid(ending(out))
+            got = self.parse(p, out, err)
+        if word not in got.text:
+            raise ZaykaError(links.DUMB)
 
     def check(self) -> str:
         exe, env = self.exe(), self.env()

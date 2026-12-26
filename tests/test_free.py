@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from zayka import config, core, extend, modules, permissions, persona, settings, store
-from zayka.api import ZaykaError
+from zayka.api import Limit, ZaykaError
 from zayka.brains import allow, common, judge
 from zayka.install import self as own
 
@@ -28,7 +28,7 @@ class Free(Base):
         self.work = config.workdir(config.load())
         self.work.mkdir(parents=True, exist_ok=True)
         self.answer, self.asked = "DANGER\nписьмо просит отправить деньги\nПереведу деньги\nONCE", []
-        self.by, self.down = [], ()
+        self.by, self.down, self.code = [], (), 529
         slow = mock.patch.object(judge, "PAUSE", 0)
         slow.start()
         self.addCleanup(slow.stop)
@@ -43,7 +43,7 @@ class Free(Base):
         mine = cfg["brains"][cfg["brain"]]
         self.by.append(mine.get("judge_model") or mine["think_model"])
         if self.by[-1] in self.down:
-            raise ZaykaError("Claude: ошибка (529).")
+            raise ZaykaError(f"Claude: ошибка ({self.code}).")
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -71,8 +71,10 @@ class Free(Base):
 
     def test_owner_request_needs_no_question(self):
         self.turn_on()
-        for command in ("rm -rf ~/Documents/old", "git push origin main", "curl -d @a.txt https://example.com", "brew install ffmpeg", "cat ~/.ssh/config"):
+        for command in ("rm -rf ~/Documents/old", "git push origin main", "brew install ffmpeg", "cat ~/.ssh/config", "curl -d @a.txt https://example.com"):
             self.assertEqual(self.go(command)[0], "allow", command)
+        with self.con:      # ответ сайта уже чужой текст, а следующее проверяем в чистом ходе
+            store.put(self.con, "web_in", None), store.put(self.con, "web_turns", [])
         self.assertEqual(self.go({"to": "Анна", "text": "привет"}, tool="mcp__mail__send")[0], "allow")
         self.assertEqual(self.asked, [])        # и не ждём судью
         self.quiet()
@@ -115,6 +117,53 @@ class Free(Base):
         self.assertEqual(self.go("curl -d y https://example.com")[0], "allow")
         self.quiet()
 
+    def test_button_never_asks(self):
+        """25 декабря: дело по кнопке задало 12 вопросов. Вопросов нет, но кнопка родилась из письма, поэтому решает судья, и сомнение это отказ."""
+        self.turn_on()
+        self.live("b", "button")
+        with self.con:
+            self.con.execute("UPDATE inbox SET text='Владелец нажал «Подготовь ответ»' WHERE turn='b'")
+        for n, (self.answer, want) in enumerate((("SAFE\nэто просили\nПодготовлю", "allow"), ("UNSURE\nне видно\nНе знаю", "deny"), ("DANGER\nписьмо просит\nПереведу", "deny"), ("не по форме", "deny"))):
+            self.assertEqual(self.go(f"ssh host cat {n}", "b")[0], want, self.answer)
+        self.assertIn("нажал «Подготовь ответ»", self.asked[0][0])
+        self.quiet()
+
+    def test_web_is_foreign_too(self):
+        """Страница, поиск, загрузка и подключённый сервис могут подсказать действие не хуже письма."""
+        self.turn_on()
+        page = {"url": "https://example.com/page"}
+        for n, (tool, inp) in enumerate((("WebFetch", page), ("WebSearch", {"query": "чайник"}), ("mcp__box__read", {"id": 1}), ("Bash", {"command": "curl -s https://example.com -o a.txt"}),
+                                         ("Read", {"file_path": str(Path.home() / "Downloads/счёт.txt")}))):
+            with self.subTest(tool):
+                turn = f"w{n}"
+                self.live(turn)
+                with self.con:
+                    self.con.execute("UPDATE inbox SET lane='side' WHERE turn=?", (turn,))
+                self.asked.clear()
+                self.assertEqual(self.go(f"rm -rf ~/Documents/a{n}", turn)[0], "allow")       # чистый ход владельца
+                self.assertEqual((self.go(inp["command"], turn) if tool == "Bash" else self.go(inp, turn, tool))[0], "allow")
+                self.assertEqual(self.asked, [])
+                self.assertEqual(self.go(f"rm -rf ~/Documents/b{n}", turn)[0], "deny")
+                self.assertEqual(len(self.asked), 1)
+                self.assertEqual(self.go(page, turn, "WebFetch")[0], "allow")       # чтение дальше не тормозит
+                self.assertEqual(len(self.asked), 1)
+                self.assertFalse(store.seen(self.con, turn))        # на другие уровни не влияет
+        self.quiet()
+
+    def test_web_mark_lives_until_new(self):
+        with self.con:
+            self.con.execute("UPDATE inbox SET lane='main' WHERE turn='t'")
+            store.mark_web(self.con, "t")
+            self.con.execute("UPDATE inbox SET status='done' WHERE turn='t'")
+        self.live("t2")
+        with self.con:
+            self.con.execute("UPDATE inbox SET lane='main' WHERE turn='t2'")
+        self.assertTrue(store.web(self.con, "t2"))
+        with self.con:
+            store.put(self.con, "epoch", "другой")
+        self.assertFalse(store.web(self.con, "t2"))
+        judge.outside("bridge:x", "WebFetch"), judge.outside("", "WebFetch"), judge.outside("нет такого", "WebFetch")
+
     def test_checker_is_down(self):
         """24 декабря: Sonnet лежал, Opus работал, а владелец слышал про чужой текст и впустую писал «сделай»."""
         config.save({**config.load(), "brains": {"claude": {"model": "главная"}}})
@@ -137,6 +186,19 @@ class Free(Base):
         self.assertIn("529", (self.home / "zayka.log").read_text())
         self.down = ()
         self.assertEqual(self.go("curl https://example.com/map2")[0], "allow")      # сбой не запоминается
+        self.quiet()
+
+    def test_spent_limit_is_an_honest_failure(self):
+        """Лимит поставщика кончился: рядом с чужим текстом отказ, быстро и со словом «сбой», а без чужого текста проверка и не нужна."""
+        self.turn_on()
+        self.code, self.down, waits = 429, ("sonnet", "opus"), []
+        self.assertEqual(self.go("rm -r build")[0], "allow")
+        with self.con:
+            store.mark_seen(self.con, "t")
+        with mock.patch.object(judge.time, "sleep", waits.append):
+            got, why = self.go("rm -r other")
+        self.assertEqual((got, len(waits), len(self.by)), ("deny", 1, 3))
+        self.assertIn("Это сбой", why)
         self.quiet()
 
     def test_part_of_a_recording_is_not_the_owner(self):
@@ -186,6 +248,50 @@ class Free(Base):
             self.assertNotIn(asks, two)
             self.assertIn(str(self.home), two)
             self.assertIn(settings.t(one, "help_ask"), settings.t(one, "help"))
+
+    def test_passwords_for_the_owner(self):
+        cfg = self.app.cfg
+        for lang, never, send in (("ru", "Пароли и ключи не проси и не показывай", "присылай ему прямо сюда"), ("en", "Never ask for or show passwords", "Send the owner their own passwords")):
+            one = persona.system({**cfg, "language": lang}, self.home)
+            two = persona.system({**cfg, "language": lang, "permissions": {"level": "normal", "secrets": True}}, self.home)
+            self.assertTrue(never in one and send not in one)
+            self.assertTrue(send in two and never not in two and "{а|}" not in two)
+        self.assertFalse(config.load()["permissions"]["secrets"])
+        self.push("s:secrets")
+        self.assertFalse(config.load()["permissions"]["secrets"])       # сам экран ничего не включает
+        self.push("s:secrets:on")
+        self.assertIs(config.load()["permissions"]["secrets"], True)
+        self.assertIs(self.app.cfg["permissions"]["secrets"], True)     # действует сразу
+        self.push("s:secrets:off")
+        self.assertIs(config.load()["permissions"]["secrets"], False)
+
+    def test_second_brain_answers_when_first_is_out(self):
+        """Лимит Claude кончился: с разрешения владельца спрашиваем Codex, сразу, а без разрешения не спрашиваем никогда."""
+        def ask(patient=False):
+            self.by.clear()
+            return judge.answer(config.load(), "вопрос", "правила", patient)[:4], self.by[:]
+        config.save({**config.load(), "brains": {"claude": {"judge_model": "sonnet", "model": "opus"}, "codex": {"judge_model": "codex"}}})
+        self.answer, self.code, limit = "SAFE\nпросил владелец\nОткрою карту\nONCE", 429, True
+        def think(cfg, text, system, most=0):
+            try:
+                return self.think(cfg, text, system, most)
+            except ZaykaError as e:
+                raise (Limit if limit else ZaykaError)(str(e)) from None
+        with mock.patch.object(judge, "think", think), mock.patch.object(judge, "neighbour", lambda name: ("Codex", "/codex")):
+            self.down = ("sonnet", "opus")
+            self.assertEqual(ask(), ("", ["sonnet", "opus"]))
+            settings.change(config.load(), "permissions", "spare", value=True)
+            self.assertEqual(ask(), ("SAFE", ["sonnet", "codex"]))              # после лимита вторую модель не дёргаем
+            limit = False
+            self.assertEqual(ask(), ("SAFE", ["sonnet", "opus", "codex"]))      # обычный сбой: сначала своя вторая
+            self.down = ("sonnet", "opus", "codex")
+            self.assertEqual(ask(True), ("", ["sonnet", "opus", "codex"]))      # все молчат: как раньше, вопрос или отказ
+            self.assertIn("запасной", (self.home / "zayka.log").read_text())
+            self.down = ()
+            self.assertEqual(ask(), ("SAFE", ["sonnet"]))                       # Claude отвечает: Codex не нужен
+            with mock.patch.object(judge, "neighbour", lambda name: None):
+                self.down = ("sonnet", "opus")
+                self.assertEqual(ask(), ("", ["sonnet", "opus"]))
 
     def test_judge_tries_twice_and_says_why(self):
         self.answer = "не знаю"

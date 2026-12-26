@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from ... import config, persona, safe
+from ... import config, persona, safe, spend
 from ...api import NotLoggedIn, ZaykaError
 from ...brains import common
 from ...brains.codex import APPS, OFF, Codex, Server, harmless
@@ -131,7 +131,7 @@ def draw(cfg, text, ref=None, tell=print, cancelled=lambda: False, limit=LIMIT):
         try:
             with Painter(exe, d, common.clean_env(config.secrets()), cancelled=stop, limit=limit + 60,
                          ref=ref, tell=tell) as s:
-                Codex.login(s)
+                Codex({}, {}).login(s)
                 mine = s.call("config/read", {"cwd": d}).get("config") or {}
                 conf = {f"features.{f}": f == FEATURE for f in OFF}
                 conf.update({"web_search": "disabled", "project_doc_max_bytes": 0, "notify": [], "agents.enabled": False,
@@ -144,7 +144,8 @@ def draw(cfg, text, ref=None, tell=print, cancelled=lambda: False, limit=LIMIT):
                 tell("Codex запущен")
                 error = None
                 try:
-                    s.turn(s.thread, text)
+                    with spend.on("images"):
+                        s.turn(s.thread, text)
                 except common.Cancelled:
                     raise
                 except ZaykaError as e:     # картинка могла успеть до сбоя

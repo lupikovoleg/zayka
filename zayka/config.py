@@ -1,5 +1,7 @@
 """Настройки и секреты. Всё личное живёт в ZAYKA_HOME, а не рядом с кодом."""
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import tempfile
@@ -10,13 +12,13 @@ DEFAULTS = {
     "brain": "claude",
     "brains": {"claude": {"auth": "login", "model": "", "think_model": "sonnet", "judge_model": "", "effort": "",
                           "setting_sources": "user", "mcp": True},
-               "codex": {"model": "", "think_model": "", "judge_model": "", "effort": "", "sandbox": "workspace-write", "personal": False}},
+               "codex": {"auth": "login", "model": "", "think_model": "", "judge_model": "", "effort": "", "think_effort": "medium", "sandbox": "workspace-write", "personal": False}},
     "workdir": "", "voice": {"enabled": True, "hint": ""},
     # places: группы, куда Зайку добавили. Пока её никуда не добавили, модуль ничего не делает.
     "modules": {"places": {"enabled": True}}, "extensions": [],
     # ask: без вопроса только чтение и своя папка; normal: ещё то, что судья счёл безвредным; trust: всё, кроме явно опасного.
     # bridge: "safe" пропускает без вопроса безвредное в сессиях Claude Desktop. Включает только владелец кнопкой в /settings.
-    "permissions": {"level": "normal", "bridge": "ask"},
+    "permissions": {"level": "normal", "bridge": "ask", "secrets": False, "spare": False},
     # turn_hours: предел хода без признаков работы; остальное в секундах: когда отвечать рядом с занятой работой,
     # когда сказать, что она ещё идёт, и какой перерыв в связи делает нажатия кнопок устаревшими, сколько ждать судью.
     "limits": {"turn_hours": 4, "side_wait": 10, "nag_after": 600, "nag_again": 1800, "gap": 600, "judge": 45,
@@ -59,8 +61,19 @@ def save(cfg: dict) -> None:
     write_private(home() / "config.json", json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
 
 
+@contextlib.contextmanager
+def editing():
+    """Прочитать, поправить, записать. Рядом настройки меняют служба, приложение и установщик, поэтому по одному."""
+    home().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(home() / "config.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        cfg = load()
+        yield cfg
+        save(cfg)
+
+
 def secrets() -> dict:
-    """TELEGRAM_BOT_TOKEN, OWNER_ID, ANTHROPIC_API_KEY, GATEWAY_URL, GATEWAY_TOKEN."""
+    """TELEGRAM_BOT_TOKEN, OWNER_ID, ANTHROPIC_API_KEY, GATEWAY_URL, GATEWAY_TOKEN, CODEX_GATEWAY_URL, CODEX_GATEWAY_TOKEN."""
     p = home() / "secrets.json"
     if not p.exists():
         return {}

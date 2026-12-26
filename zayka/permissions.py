@@ -25,7 +25,7 @@ BLANK = set("\u115f\u1160\u2800\u3164\uffa0\u034f\u180b\u180c\u180d")
 
 def free(con, who):
     """Владелец сам включил «никогда не спрашивать». Одной строки в настройках мало: отметку в базе ставит только его кнопка."""
-    return who in ("telegram", "plaud", "mixed", "plaud-part") and config.load()["permissions"].get("level") == "free" and store.get(con, "free") is True
+    return who in ("telegram", "plaud", "button", "mixed", "plaud-part") and config.load()["permissions"].get("level") == "free" and store.get(con, "free") is True
 
 
 def visible(text):

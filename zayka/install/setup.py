@@ -21,8 +21,8 @@ MODULES = [           # (имя, вопрос, предупреждение, п�
     ("plaud", "Подключить диктофон Plaud?", "Скажешь «Зайка, …» (или имя, которое ты выбрал), и я сделаю. Остальные записи превращу "
      "в короткие итоги. Расшифровки, и чужая речь в них, уйдут выбранному ИИ. Чей голос, я не различаю, поэтому на важное спрошу кнопкой. "
      "Нужна программа @plaud-ai/cli.", True),
-    ("inbox", "Подключить почту и личный Telegram?", "Доступ только на чтение. Но отобранные письма и сообщения, "
-     "вместе с именами, адресами и названиями вложений, уходят выбранному ИИ и его поставщику. Не включай, если переписку "
+    ("inbox", "Подключить почту и личный Telegram?", "Почту только читаю, а в Telegram от твоего имени пишу, только когда нажмёшь «Отправить». Отобранные письма и сообщения, "
+     "вместе с именами, адресами и названиями вложений, уходят выбранному ИИ и его поставщику, а ради договорённостей раз в день и новые личные сообщения. Не включай, если переписку "
      "нельзя передавать третьим лицам. Вход в личный Telegram даёт программе доступ ко всем твоим чатам. "
      "За группами и каналами следит, только если сам их добавишь.", False),
     ("memory", "Включить память?", "Зайка хранит заметки о тебе и твоих правилах на этом Mac. "
@@ -48,13 +48,21 @@ def bot_id(token):
     return token.partition(":")[0]
 
 
-def pair(tg, username):
-    """Владельцем станет тот, кто пришлёт боту одноразовый код с экрана. Возвращает (id, следующий offset)."""
-    code = f"{secrets.randbelow(10**8):08}"
+def agreed(who):
+    return ui.yes(f"Код пришёл от: {who}. Это ты?")
+
+
+def shown(username, code):
     print(f"\nОткрой своего бота и отправь ему этот код: {code}\nИли открой ссылку и нажми «Старт»: "
           f"https://t.me/{username}?start={code}\nКод действует 10 минут, никому его не показывай. Жду...")
+
+
+def pair(tg, username, show=shown, agree=agreed, go=lambda: True):
+    """Владельцем станет тот, кто пришлёт боту одноразовый код с экрана. Возвращает (id, следующий offset)."""
+    code = f"{secrets.randbelow(10**8):08}"
+    show(username, code)
     end, offset, tries = time.monotonic() + PAIR_TIME, 0, 0
-    while time.monotonic() < end and tries < PAIR_TRIES:
+    while go() and time.monotonic() < end and tries < PAIR_TRIES:
         for upd in tg.call("getUpdates", wait=40, timeout=20, offset=offset, allowed_updates=["message"]):
             offset, m = upd["update_id"] + 1, upd.get("message") or {}
             who = m.get("from") or {}
@@ -64,7 +72,7 @@ def pair(tg, username):
             if secrets.compare_digest(got.encode(), code.encode()):
                 name = " ".join(filter(None, (who.get("first_name"), who.get("last_name"))))
                 login = f" (@{who['username']})" if who.get("username") else ""
-                if ui.yes(f"Код пришёл от: {''.join(c for c in name if c.isprintable())}{login}. Это ты?"):
+                if agree(f"{''.join(c for c in name if c.isprintable())}{login}"):
                     return who["id"], offset
                 raise SystemExit("Тогда ничего не сохранено. Запусти настройку ещё раз, код будет новый.")
             tries += bool(got)
@@ -94,6 +102,12 @@ def bot(cfg):
                           404: "Telegram не принял токен. Ничего не сохранено.",
                           409: "Этого бота уже слушает другая программа. Останови её или создай нового бота."}
                          .get(e.code, f"Telegram не ответил ({e}). Проверь связь и повтори.")) from None
+    adopt(token, owner, offset)
+    print("Бот подключён. Слушаться он будет только тебя.")
+
+
+def adopt(token, owner, offset):
+    """Новый бот или новый владелец."""
     service.bootout()  # иначе служба со старым токеном перезапишет отметку о прочитанном
     config.set_secrets(TELEGRAM_BOT_TOKEN=token, OWNER_ID=owner)
     con = store.connect()
@@ -102,7 +116,6 @@ def bot(cfg):
         store.put(con, "met", False)    # новый владелец: Зайка представится сама
         store.put(con, "menu", None)
     con.close()
-    print("Бот подключён. Слушаться он будет только тебя.")
 
 
 # ---------- мозг ----------

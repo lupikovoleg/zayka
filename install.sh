@@ -38,7 +38,7 @@ find_python() {
 if [ "$(uname -s)" != Darwin ]; then say "Зайка работает только на macOS."; exit 1; fi
 if [ "$(uname -m)" != arm64 ]; then say "Внимание: проверялась только на Apple Silicon."; fi
 
-PY="$(find_python || true)"
+PY="${ZAYKA_PYTHON:-$(find_python || true)}"   # приложение приносит Python с собой
 if [ -z "$PY" ] && [ -z "$CHECK" ]; then
   say "Нужен Python 3.11 или новее."
   if command -v brew >/dev/null 2>&1 && [ -t 0 ]; then

@@ -13,9 +13,9 @@ import threading
 import time
 from pathlib import Path
 
-from ..api import NotLoggedIn, PermissionAsk, Result, ZaykaError
-from .. import config, permissions, persona, store
-from . import common, judge
+from ..api import Limit, NotLoggedIn, PermissionAsk, Result, ZaykaError
+from .. import config, permissions, persona, spend, store
+from . import common, judge, links
 from .claude import media
 
 APPS = [f"/Applications/{app}.app/Contents/Resources/{path}" for app in ("ChatGPT", "Codex")
@@ -23,6 +23,7 @@ APPS = [f"/Applications/{app}.app/Contents/Resources/{path}" for app in ("ChatGP
 RPC_LIMIT = 60
 FAREWELL = 1            # сколько после отмены ждать, что Codex закончит сам
 LOGIN = "Codex не вошёл в аккаунт. Войдите в приложении или в терминале: codex login"
+GATE = "ZAYKA_GATE_KEY"     # ключ чужого сервиса. Codex берёт его из окружения, а командам не передаёт
 DENIED = "Недоступно: запрос отклонён."
 
 # Чем модель могла бы читать файлы или ходить наружу. Для think всё это выключено.
@@ -57,11 +58,18 @@ REFUSE = {
 }
 
 
+def count(bill: dict, u: dict):
+    """У Codex прочитанное из кеша входит в inputTokens, а рассуждения в outputTokens."""
+    read, write = u.get("cachedInputTokens") or 0, u.get("cacheWriteInputTokens") or 0
+    for k, v in (("input", max(0, (u.get("inputTokens") or 0) - read - write)), ("cache_write", write), ("cache_read", read), ("output", u.get("outputTokens") or 0)):
+        bill[k] += v
+
+
 class Server:
     """Процесс app-server. Читает отдельный поток, вопросы владельцу задаёт другой: ход при этом не замирает."""
 
-    def __init__(self, exe: str, cwd, env: dict, ask=None, cancelled=lambda: False, limit: float = common.TURN_LIMIT, turn="", progress=None):
-        self.progress = progress or (lambda *a: None)
+    def __init__(self, exe: str, cwd, env: dict, ask=None, cancelled=lambda: False, limit: float = common.TURN_LIMIT, turn="", progress=None, login=LOGIN):
+        self.progress, self.login = progress or (lambda *a: None), login
         self.turn_id, self.who = turn, ""      # чей ход: владельца, модуля или сторожа
         self.ask, self.cancelled = ask, cancelled
         self.inbox, self.asks = queue.Queue(), queue.Queue()
@@ -72,6 +80,7 @@ class Server:
         self.first: dict[str, tuple] = {}      # itemId -> что именно спросили первым
         self.answers: dict[str, str] = {}      # ключ -> ответ владельца
         self.resolved: set = set()             # запросы, которые сервер закрыл сам
+        self.link, self.model = "login", ""
         self.p = common.spawn([exe, "app-server"], cwd, env, stderr=subprocess.DEVNULL)
         self.patience = common.Patience(limit, self.p.pid, alive=bool(ask))
         threading.Thread(target=self.read, daemon=True).start()
@@ -152,7 +161,10 @@ class Server:
             if m and m.get("id") == me and "method" not in m:
                 if "error" in m:
                     raise RpcError(method, m["error"])
-                return m.get("result") or {}
+                got = m.get("result") or {}
+                if method in ("thread/start", "thread/resume"):
+                    self.model = got.get("model") or params.get("model") or ""
+                return got
             if self.cancelled():
                 raise common.Cancelled
             if time.monotonic() > end:
@@ -183,7 +195,7 @@ class Server:
             if ask.tool == "Bash":
                 plain = pr.get("kind") in (None, "command") and not pr.get("networkApprovalContext")
                 got = common.bash(ask.body, ask.cwd, self.who, True)
-                return "judge" if got == "allow" and not plain else got
+                return "judge" if got == "allow" and (not plain or common.foreign_note(self.turn_id, ask.body)) else got
             files = [p for c in self.changes.get(pr.get("itemId"), []) for p in (c.get("path"), (c.get("kind") or {}).get("move_path")) if p]
             got = {common.write(p, ask.cwd or self.cwd, self.who) for p in files}
             if pr.get("grantRoot"):
@@ -251,6 +263,8 @@ class Server:
                         self.answers[ask.key] = "no"
                 if not self.closed:
                     yes = self.answers[ask.key] == "yes"
+                    if yes:
+                        judge.outside(self.turn_id, ask.tool, ask.body)
                     self.write({"id": rid, "result": {"decision": "accept" if yes else "decline"}})
             except ZaykaError:
                 return                      # сервер умер, об этом скажет основной поток
@@ -260,6 +274,15 @@ class Server:
     # Ход
 
     def turn(self, thread: str, text: str, strict=False, images=()) -> Result:
+        bill, ok = dict.fromkeys(spend.KINDS, 0), False
+        try:
+            got = self.talk(thread, text, strict, images, bill)
+            ok = True
+            return got
+        finally:        # остановили или сломалось: токены уже потрачены
+            spend.add("codex", self.link, {self.model: bill}, ok)
+
+    def talk(self, thread, text, strict, images, bill) -> Result:
         tid, last, final, used, total, size, live = None, "", "", 0, None, 0, ("", "")
         me = self.n = self.n + 1
         self.write({"id": me, "method": "turn/start",
@@ -296,6 +319,8 @@ class Server:
                 item = pr.get("item") or {}
                 if strict and not harmless(item):
                     raise ZaykaError("Codex попытался применить инструмент при разборе чужого текста, разбор остановлен.")
+                if item.get("type") in ("webSearch", "mcpToolCall"):
+                    judge.outside(self.turn_id, "WebSearch")
                 if method == "item/started" and item.get("type") in DOING:
                     self.progress(DOING[item["type"]], "", "")
                 if method == "item/completed" and item.get("type") == "agentMessage":
@@ -311,10 +336,11 @@ class Server:
                     total = usage.get("total")
                     size = (usage.get("last") or {}).get("totalTokens") or 0
                     used += size
+                    count(bill, usage.get("last") or {})
             elif method == "turn/completed" and pr["turn"].get("id") == tid:
                 self.give_back([x for got in steers.values() for x in got])
                 if pr["turn"].get("status") != "completed":
-                    raise failure(pr["turn"].get("error"))
+                    raise failure(pr["turn"].get("error"), self.login)
                 return Result(final or last, thread, used, size)
 
     def steer(self, thread, tid, steers):
@@ -364,12 +390,14 @@ DOING = {"commandExecution": "Bash", "fileChange": "Edit", "webSearch": "WebSear
 class RpcError(ZaykaError):
     def __init__(self, method: str, error: dict):
         text = str((error or {}).get("message"))
+        # Чужой сервис сменили или убрали: разговор привязан к прежнему и в новом не откроется.
         self.lost = (method == "thread/resume" and (error or {}).get("code") == -32600
-                     and text.startswith(("no rollout found for thread id", "invalid session id")))
+                     and (text.startswith(("no rollout found for thread id", "invalid session id", "Cannot change this thread's model provider"))
+                          or ((error or {}).get("data") or {}).get("type") == "modelProviderNotConfigured"))
         super().__init__(f"Codex: ошибка {method} (код {(error or {}).get('code')}).")
 
 
-def failure(error: dict | None) -> ZaykaError:
+def failure(error: dict | None, login=LOGIN) -> ZaykaError:
     """Только служебный код: в сообщении сервера бывают адреса и куски запроса."""
     info = (error or {}).get("codexErrorInfo")
     status = None
@@ -377,9 +405,13 @@ def failure(error: dict | None) -> ZaykaError:
         info, body = next(iter(info.items()))
         status = body.get("httpStatusCode") if isinstance(body, dict) else None
     if info == "unauthorized" or status == 401:
-        return NotLoggedIn(LOGIN)
+        return NotLoggedIn(login)
+    if status == 404 and login != LOGIN:
+        return ZaykaError(links.UNKNOWN)
+    if status == 429:
+        return Limit("Codex: просит подождать, запросов слишком много.")
     if info == "usageLimitExceeded":
-        return ZaykaError("Codex: лимит подписки исчерпан.")
+        return Limit("Codex: лимит подписки исчерпан.")
     code = info if isinstance(info, str) and re.fullmatch(r"\w{1,50}", info) else "без кода"
     return ZaykaError(f"Codex: ход не завершён ({code}{f', {status}' if status else ''}).")
 
@@ -389,10 +421,19 @@ class Codex:
 
     def __init__(self, cfg: dict, secrets: dict):
         self.cfg, self.secrets = cfg, secrets
+        self.auth = cfg.get("auth") or "login"
+        if self.auth not in ("login", "gateway"):
+            raise ZaykaError("Codex: auth может быть login или gateway.")
         self.told: dict[str, str] = {}      # разговор -> system, который он уже знает
         self.sandbox = cfg.get("sandbox") or "workspace-write"
         if self.sandbox not in ("read-only", "workspace-write", "danger-full-access"):
             raise ZaykaError("Codex: sandbox может быть read-only, workspace-write или danger-full-access.")
+
+    def exe(self) -> str:
+        got = common.find("codex", *APPS)
+        if not got:
+            raise ZaykaError("Codex не найден. Установите приложение ChatGPT или Codex CLI.")
+        return got
 
     def home(self) -> str | None:
         """Личные правила Codex выполняют команды без нашего вопроса, а выключателя у app-server нет: проверено.
@@ -400,7 +441,7 @@ class Codex:
         mine = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         if not any(mine.glob("rules/*.rules")):
             return None
-        if not (mine / "auth.json").is_file():
+        if self.auth == "login" and not (mine / "auth.json").is_file():
             raise ZaykaError("Codex: у тебя есть личные правила, которые выполняют команды без вопроса, а отделить их не "
                              "получилось: вход хранится не в файле. Убери правила из папки rules или выбери мозгом Claude.")
         own = config.home().expanduser().absolute() / "codex"
@@ -422,26 +463,41 @@ class Codex:
         return str(own)
 
     def server(self, cwd, turn="", isolate=True, **kw) -> Server:
-        exe = common.find("codex", *APPS)
-        if not exe:
-            raise ZaykaError("Codex не найден. Установите приложение ChatGPT или Codex CLI.")
-        env = common.clean_env(self.secrets)
+        exe, env = self.exe(), common.clean_env(self.secrets)
         if turn:
             env = common.turn_env(env, turn)
         if isolate and (home := self.home()):
             env["CODEX_HOME"] = home
-        return Server(exe, cwd, env, turn=turn, **kw)
+        if self.auth == "gateway":
+            env[GATE], kw["login"] = self.secret("CODEX_GATEWAY_TOKEN"), links.REFUSED
+        s = Server(exe, cwd, env, turn=turn, **kw)
+        s.link = self.auth
+        return s
 
-    @staticmethod
-    def login(s: Server) -> dict:
+    def secret(self, name: str) -> str:
+        if not self.secrets.get(name):
+            raise NotLoggedIn(f"Codex: не задан {name}.")
+        return self.secrets[name]
+
+    def service(self, **more) -> dict:
+        """Чужой сервис вместо OpenAI. Описание нужно и при продолжении разговора: сам Codex его не помнит."""
+        if self.auth != "gateway":
+            return {}
+        return {"model_providers": {"zayka": {"name": "Gateway", "base_url": self.secret("CODEX_GATEWAY_URL"), "env_key": GATE, "wire_api": "responses", **more}},
+                "shell_environment_policy": {"filters": {GATE: "exclude"}}}
+
+    def login(self, s: Server) -> dict:
+        if self.auth == "gateway":
+            return {}
         d = s.call("account/read", {"refreshToken": False})
         if d.get("requiresOpenaiAuth") and not d.get("account"):
             raise NotLoggedIn(LOGIN)
         return d.get("account") or {}
 
-    @staticmethod
-    def options(cwd, model: str | None) -> dict:
+    def options(self, cwd, model: str | None) -> dict:
         opts = {"cwd": str(cwd), "approvalPolicy": "untrusted", "approvalsReviewer": "user"}
+        if self.auth == "gateway":
+            opts["modelProvider"] = "zayka"
         return {**opts, "model": model} if model else opts
 
     def run(self, text, session_id, *, system, workdir, ask, cancelled, turn="", progress=None) -> Result:
@@ -455,7 +511,7 @@ class Codex:
         # Ходам, где говорить мог посторонний, запись закрыта и в рабочей папке: её откроет только ответ владельца.
         sandbox = "read-only" if common.source(turn) in ("scout", common.PART) else self.sandbox
         opts = {**self.options(workdir, self.cfg.get("model")), "sandbox": sandbox, "developerInstructions": system,
-                "config": {**NO_MEMORY, "features.hooks": False, "notify": []}}
+                "config": {**NO_MEMORY, **self.service(), "features.hooks": False, "notify": []}}
         with self.server(workdir, turn, limit=common.turn_limit(), ask=ask, cancelled=cancelled, progress=progress) as s:
             self.login(s)
             if self.cfg.get("effort"):
@@ -492,25 +548,55 @@ class Codex:
         images = [{"type": "image", "url": f"data:{media(i)};base64,{base64.b64encode(i).decode()}"} for i in images]
         with tempfile.TemporaryDirectory(prefix="zayka-think-") as d, self.server(d, isolate=False, limit=timeout) as s:
             self.login(s)
-            mine = s.call("config/read", {"cwd": d}).get("config") or {}
             opts = self.options(d, self.cfg.get("think_model") or self.cfg.get("model"))
             off = {f"features.{f}": False for f in OFF}
             if self.cfg.get("think_effort"):
                 off["model_reasoning_effort"] = self.cfg["think_effort"]
-            off.update({
-                "web_search": "disabled", "project_doc_max_bytes": 0, "notify": [], "agents.enabled": False,
-                "mcp_servers": {n: {"enabled": False} for n in mine.get("mcp_servers") or {}},
-                "default_permissions": "zayka", "permissions": {"zayka": {"extends": ":read-only", "filesystem": {
-                    p: "deny" for p in [str(Path.home()), *common.secret_dirs()]}}}})
-            got = s.call("thread/start", {**opts, "ephemeral": True, "config": off,
-                                          "baseInstructions": system, "developerInstructions": ""})
-            # Старый Codex мог не понять профиль и взять песочницу из личных настроек, а там бывает полный доступ.
-            if (got.get("activePermissionProfile") or {}).get("id") != "zayka":
-                raise ZaykaError("Codex не включил запрет чтения файлов, разбор остановлен. Его нужно обновить.")
-            got = s.turn(got["thread"]["id"], text, strict=True, images=images)
+            got = s.turn(self.closed(s, d, {**opts, "baseInstructions": system, "developerInstructions": ""}, {**off, "agents.enabled": False}),
+                         text, strict=True, images=images)
         return Result(got.text, None, got.tokens)
 
+    def closed(self, s: Server, d, opts: dict, more: dict) -> str:
+        """Разговор на один раз, которому не видны ни домашняя папка, ни секреты, ни сеть, ни чужие серверы MCP."""
+        mine = s.call("config/read", {"cwd": d}).get("config") or {}
+        got = s.call("thread/start", {**opts, "ephemeral": True, "config": {
+            **self.service(), **more, "web_search": "disabled", "project_doc_max_bytes": 0, "notify": [],
+            "mcp_servers": {n: {"enabled": False} for n in mine.get("mcp_servers") or {}},
+            "default_permissions": "zayka", "permissions": {"zayka": {"extends": ":read-only", "filesystem": {
+                p: "deny" for p in [str(Path.home()), *common.secret_dirs()]}}}}})
+        # Старый Codex мог не понять профиль и взять песочницу из личных настроек, а там бывает полный доступ.
+        if (got.get("activePermissionProfile") or {}).get("id") != "zayka":
+            raise ZaykaError("Codex не включил запрет чтения файлов, разбор остановлен. Его нужно обновить.")
+        return got["thread"]["id"]
+
+    def models(self) -> dict:
+        """Какие модели есть и какая работает, когда своей не выбрали. Токены не тратятся."""
+        if self.auth == "gateway":
+            return {"now": "", "models": [{**m, "real": ""} for m in links.listed(self.secret("CODEX_GATEWAY_URL"), self.secret("CODEX_GATEWAY_TOKEN"))]}
+        rows, more = [], None
+        with tempfile.TemporaryDirectory(prefix="zayka-models-") as d, self.server(d, isolate=False) as s:
+            self.login(s)
+            for _ in range(10):
+                got = s.call("model/list", {"limit": 100, "includeHidden": False, **({"cursor": more} if more else {})})
+                rows += got.get("data") or []
+                if not (more := got.get("nextCursor")):
+                    break
+            now = s.call("thread/start", {"cwd": d, "ephemeral": True, "config": {**NO_MEMORY, "features.hooks": False, "notify": []}}).get("model") or ""
+        return {"now": now, "models": [{"id": str(m["model"]), "title": str(m.get("displayName") or m["model"]), "real": ""} for m in rows if m.get("model")]}
+
+    def probe(self, model: str | None = None) -> None:
+        """То же, что у Claude: короткий ход с файлом, который модель должна открыть сама."""
+        with spend.on("setup"), links.riddle() as (d, word, ask), self.server(d, isolate=False, limit=links.WAIT) as s:
+            self.login(s)
+            opts = {**self.options(d, model or self.cfg.get("model")), "approvalPolicy": "never"}
+            got = s.turn(self.closed(s, d, opts, {**NO_MEMORY, "features.hooks": False, **self.service(request_max_retries=0, stream_max_retries=0)}), ask)
+        if word not in got.text:
+            raise ZaykaError(links.DUMB)
+
     def check(self) -> str:
+        if self.auth == "gateway":
+            self.secret("CODEX_GATEWAY_URL"), self.secret("CODEX_GATEWAY_TOKEN")
+            return "Codex: другой сервис задан, проверится первым ответом"
         with tempfile.TemporaryDirectory(prefix="zayka-check-") as d, self.server(d) as s:
             a = self.login(s)
         plan = f", план {a['planType']}" if a.get("planType") else ""

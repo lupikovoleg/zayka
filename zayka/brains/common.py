@@ -35,15 +35,15 @@ WORD = r"""(?:'[^']*'|"[^"$`\\]*"|(?:~/)?[\w./:@%+,-]+)"""
 # Команды Зайки, о которых не нужно спрашивать: точные подкоманды, а не первые слова. Они читают то, что владелец сам
 # включил, или обращаются только к нему. Команды модуля действуют, лишь пока модуль включён. У «чтения» прав больше
 # нет ни у кого: ходу сторожа доступны только они, без записи и без вопросов владельцу.
-READ = {"history": "list|search|read", "memory": "list|read|search", "scout": "show|list|task list|watch list|watch show|level$",
-        "plaud": "list|search|read", "inbox": "tg-waiting|tg-read|tg-search|mail-list|mail-search|mail-read|signal|watch list",
+READ = {"history": "list|search|read", "memory": "list|read|search|self$", "scout": "show|list|task list|watch list|watch show|level$",
+        "plaud": "list|search|read", "inbox": "tg-waiting|tg-read|tg-search|mail-list|mail-search|mail-read|signal|watch list|debts list$",
         "calendar": "list|find", "places": "list|show|log|facts$"}
-WRITE = {"memory": "save", "desktop": "status|result|cancel", "images": "make",
+WRITE = {"inbox": "draft|debts done|debts later", "memory": "save|tidy|self", "desktop": "status|result|cancel", "images": "make",
          # Сами решают, хватит ли слов владельца, а всё остальное показывают ему карточкой с кнопкой.
          "places": "manner|about|project|digest|draft|pause|resume|leave|forget"}
 # Скачивают чужие файлы или меняют дела сторожа, поэтому только в ходе самого владельца. Дела проверяют это ещё раз
 # сами (owner_only), а о каждом новом владельцу приходит сообщение с отменой.
-OWNER = {"inbox": "tg-files|tg-photos|mail-files|watch add|watch remove|calls loud",
+OWNER = {"inbox": "tg-files|tg-photos|mail-files|watch add|watch remove|calls loud|debts add|debts edit|debts drop",
          "scout": "task add|task remove|task pause|task resume|watch add|watch remove"}
 OWNERS = ("telegram", "plaud")
 PART = "plaud-part"     # команда из середины записи: её мог сказать посторонний, поэтому всё, кроме чтения, с кнопкой
@@ -156,8 +156,8 @@ def banned(command: str, who: str) -> bool:
 
 
 HARD = re.compile(r"module\s+\S+\s+(?:setup|send|forget|import|level|next|claim|done|fail|seen|(?:task|watch)\s+(?:add|remove))|--rul|"
-                  r"(?:zayka['\"]?|\$\{?=?\w+\}?)\s+['\"]?(?:setup|service|update|migrate|permission-hook|run)\b")
-PART_HARD = re.compile(r"module\s+\S+\s+(?:save|make|cancel|tg-files|tg-photos|mail-files|task\s+(?:pause|resume))|remind\s+cancel|\s(?:file|forwarded)\b")
+                  r"(?:zayka['\"]?|\$\{?=?\w+\}?)\s+['\"]?(?:setup|service|update|migrate|permission-hook|run|app)\b")
+PART_HARD = re.compile(r"module\s+\S+\s+(?:save|self\s+\S|make|cancel|tg-files|tg-photos|mail-files|task\s+(?:pause|resume))|remind\s+cancel|\s(?:file|forwarded)\b")
 
 
 def mine(command: str, who: str = "") -> bool:
@@ -218,8 +218,12 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
     if not listed(WRITE):
         return False
     keys = [a for a in tail[1:] if a.startswith("-")]
+    if name == "inbox" and tail[0] == "debts":
+        return who in (*OWNERS, "mixed") and not keys
+    if name == "inbox":         # только карточка с кнопкой. Кому писать, выбирает владелец; в ходе с чужим текстом лишь ответ туда, откуда он пришёл
+        return bool(keys) and all(k in ("--signal", "--again", "--reply") or k == "--to" and who in OWNERS for k in keys)
     if name == "memory":        # правило поведения и любой незнакомый ключ: только с вопросом
-        return not keys
+        return not keys and (tail[0] == "tidy" or who in OWNERS)
     if name == "places":
         return all(k in ("--signal", "--off") for k in keys)
     if name == "images":        # картинка для правки только из рабочей папки
@@ -347,6 +351,21 @@ def reading(command: str, cwd: str, codex: bool = False, who: str = "", wide: bo
     except (OSError, ValueError, RuntimeError):     # слишком много файлов, странный путь
         return False
     return ok
+
+
+KEEPS = re.compile(r"\bmemory['\"]?\s+['\"]?(?:save\b|self\b['\"]?\s+\S)")
+
+
+def foreign_note(turn: str, command: str) -> bool:
+    """Запись в память, когда в разговоре уже есть чужое: письма, чаты, сайты. Останется она навсегда, а метка разговора нет, поэтому такую сверяет
+    судья со словами владельца."""
+    if not turn or not KEEPS.search(command):
+        return False
+    con = store.connect()
+    try:
+        return source(turn) not in OWNERS or store.seen(con, turn) or store.web(con, turn)
+    finally:
+        con.close()
 
 
 def bash(command: str, cwd: str, who: str, codex: bool = False) -> str:

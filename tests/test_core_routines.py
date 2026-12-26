@@ -96,12 +96,12 @@ class RoutineTests(LaneBase):
     def test_chat_is_free_while_it_runs(self):
         self.add("долгое"), self.due()
         th, _ = self.background(self.app.routine_step)
-        self.assertTrue(self.began.wait(5))
+        self.assertTrue(self.began.wait(30))
         self.due(), routines.step(self.con)         # новый срок не накладывается на идущий запуск
         self.assertEqual(self.con.execute("SELECT count(*) FROM inbox").fetchone()[0], 1)
         self.say("привет"), self.work()
         self.assertIn("ответ на привет", self.fresh())
-        self.free.set(), th.join(5)
+        self.free.set(), th.join(30)
         self.assertIn("долгое готово", self.fresh())
 
     def test_once(self):

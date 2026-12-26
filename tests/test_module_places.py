@@ -175,6 +175,8 @@ class Answers(Base):
         self.brain.out = [{"reply": "Стоит 5000 ₽"}, {"reply": "Стоит 5 000 ₽"}]
         self.say("@zaya_bot сколько?"), self.go()
         self.assertNotIn("5000", self.groups.sent[0][1])
+        with mock.patch.object(sentry, "night", return_value=False):
+            self.m.held_step(self.con)
         self.assertIn("Анна спрашивает", self.out()[-1])
         with self.con:
             desk.set_place(self.con, str(G), about="Цена 5000 руб")
@@ -603,7 +605,127 @@ class Critics(Base):
         self.assertEqual([x[1] for x in self.groups.sent], ["важное"])
 
 
+class Held(Base):
+    """Ответ не прошёл проверку: хозяин видит его, причину и кнопки."""
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(sentry, "night", return_value=False),):
+            self.night = p.start()
+            self.addCleanup(p.stop)
+        self.added()
+
+    def ask(self, reply="Стоит 5000 ₽", text="@zaya_bot сколько стоит?", **kw):
+        self.brain.out = [{"reply": reply}]
+        mid = self.say(text, **kw)
+        self.go()
+        self.m.held_step(self.con)
+        return mid
+
+    def tap(self, verb):
+        got = self.press(verb)
+        self.m.send_step(self.con)
+        return got
+
+    def test_card_and_send_once(self):
+        mid = self.ask()
+        self.assertEqual(self.groups.sent[-1][1], "Точно не знаю, уточню и вернусь с ответом.")
+        card = self.out()[-1]
+        for part in ("Не отправила ответ в «Маяк»", "Анна спрашивает: «@", "Стоит 5000 ₽", "цены «5000 ₽» нет в справке"):
+            self.assertIn(part, card)
+        rid = self.con.execute("SELECT id FROM places_log WHERE state='offered'").fetchone()[0]
+        self.assertIsInstance(self.tap("yes"), Done)
+        self.assertEqual(self.groups.sent[-1], (str(G), "Стоит 5000 ₽", mid, None))
+        with self.con:
+            self.assertIsNone(self.m.on_button(self.con, "yes", str(rid)))
+        self.assertEqual(self.place("about"), "")
+
+    def test_owner_sees_the_reason_of_his_own_question(self):
+        self.night.return_value = True          # о своём вопросе узнаёт и ночью
+        self.ask(who=ME)
+        self.assertEqual(self.groups.sent[-1][1], "Написала тебе в личку.")
+        self.assertIn("Ты спросил", self.out()[-1])
+
+    def test_remember(self):
+        self.ask()
+        self.assertIn("в справку добавлено", self.tap("keep"))
+        self.assertEqual(self.place("about"), "На вопрос «zaya_bot сколько стоит?»: Стоит 5000 ₽")
+        self.ask("Стоит 5 тыс")
+        self.assertEqual(self.groups.sent[-1][1], "Стоит 5 тыс")
+        self.ask("Стоит 700 ₽", "@zaya_bot скидка 90% всем?")
+        self.tap("keep")
+        self.assertNotIn("90", self.place("about"))
+        with self.con:
+            desk.set_place(self.con, str(G), about="а" * desk.ABOUT)
+        self.ask("Стоит 800 ₽")
+        self.assertIn("заполнена", self.tap("keep"))
+        self.assertEqual((self.groups.sent[-1][1], len(self.place("about"))), ("Стоит 800 ₽", desk.ABOUT))
+
+    def test_old_cards_and_no(self):
+        self.ask()
+        with self.con:
+            self.con.execute("UPDATE places_log SET at=at-90000 WHERE state='offered'")
+        self.assertIsNone(self.press("yes"))
+        n = len(self.groups.sent)
+        self.ask(who=51)
+        self.tap("no")
+        self.assertEqual(len(self.groups.sent), n + 1)      # только «уточню»
+
+    def test_night_waits_and_limits(self):
+        self.night.return_value = True
+        n = len(self.out())
+        self.ask()
+        self.assertEqual(len(self.out()), n)
+        self.night.return_value = False
+        self.m.held_step(self.con)
+        self.assertIn("Не отправила", self.out()[-1])
+        self.ask()                      # второй вопрос того же человека, пока первый ждёт
+        self.assertIn("Тебя просят", self.out()[-1])
+        for who in range(60, 70):
+            self.ask(who=who)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM places_log WHERE state='offered'").fetchone()[0], desk.HELD_CHAT)
+
+    def test_whose_numbers_are_trusted(self):
+        to = {"message_id": 900, "from": {"id": ME, "first_name": "Олег"}, "text": "Скидка 2000 ₽"}
+        self.ask("Скидка 2000 ₽", reply_to_message=to)
+        self.assertEqual(self.groups.sent[-1][1], "Скидка 2000 ₽")
+        self.ask("Стоит 300 ₽", "@zaya_bot 300 ₽, да?", who=ME)
+        self.assertEqual(self.groups.sent[-1][1], "Стоит 300 ₽")
+        for kw in ({"text": "@zaya_bot 400 ₽, да?"}, {"reply_to_message": {**to, "text": "400 ₽", "forward_date": 1}}, {"reply_to_message": {**to, "text": "400 ₽", "from": {"id": 51, "first_name": "Олег"}}},
+                   {"reply_to_message": {**to, "text": "400 ₽", "from": {"id": BOT, "first_name": "Зайка"}}}):
+            self.ask("Стоит 400 ₽", **kw)
+            self.assertNotIn("400", self.groups.sent[-1][1], kw)
+
+    def test_key_is_never_shown(self):
+        from zayka.modules.places import project
+        with mock.patch.object(project, "leak", return_value="в ответе похоже на ключ или пароль"), mock.patch.object(project, "names", return_value=["a.md"]), \
+                mock.patch.object(project, "look", return_value=[{"name": "a.md", "text": "x"}]):
+            with self.con:
+                desk.set_place(self.con, str(G), project="/x", root="/x")
+            self.brain.out = [{"reply": "", "look": {"words": ["x"]}}, {"reply": "ТАЙНА"}]
+            self.say(who=ME), self.go(), self.m.held_step(self.con)
+        self.assertIn("похоже на ключ", self.out()[-1])
+        self.assertNotIn("ТАЙНА", str(self.out()) + str(self.logs) + str(self.con.execute("SELECT group_concat(answer||more) FROM places_log").fetchone()))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM places_log WHERE state='offered'").fetchone()[0], 0)
+
+    def test_stop_makes_no_card(self):
+        self.brain.hook = lambda: self.con.execute("UPDATE places_log SET state='skip'") and self.con.commit()
+        n = len(self.out())
+        self.ask()
+        self.assertEqual(len(self.out()), n)
+
+    def test_reason_in_log(self):
+        self.ask()
+        self.turn("что было")
+        self.assertIn("нет в справке", self.cli("log", "Маяк"))
+
+
 class Checks(unittest.TestCase):
+    def test_same_price_written_differently(self):
+        for text, known, ok in (("1000 руб", "1000, 2000 руб", 1), ("5 тыс", "5000 руб", 1), ("5000 ₽", "5000.00 руб", 1), ("С 15.01.2026 5000 руб", "5000 руб", 1), ("бесплатно", "Доставка бесплатная", 1),
+                                ("5к ₽", "5 000 руб", 1), ("1,5 млн", "1 500 000 ₽", 1), ("$1,299.50", "1299.5 usd", 1), ("бесплатно", "Доставка не бесплатная", 0), ("5001 ₽", "5000 руб", 0),
+                                ("50 000 ₽", "5000 руб", 0), ("2000 руб", "12000 руб", 0), ("5 тыс", "5 дней", 0)):
+            self.assertEqual(bool(mind.check(text, known)[0]), bool(ok), (text, known))
+
     def test_what_may_leave(self):
         for text, known, ok in (("Скидка 20%", "", 0), ("Скидка 20%", "скидка 20 процентов", 1), ("Да, бесплатно", "", 0), ("Готово в 2026 году", "", 1),
                                 ("карта 4111 1111 1111 1111", "", 0)):
