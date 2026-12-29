@@ -236,7 +236,7 @@ def allowed(args: list, cfg: dict, on, cwd: str, who: str) -> bool:
 
 
 # Программы, которые только читают и не умеют ни писать, ни запускать другие.
-READERS = set("ls cat head tail wc grep egrep fgrep pwd stat file du df uname whoami basename dirname cut tr echo cmp cksum "
+READERS = set("ls cat head tail wc grep egrep fgrep /usr/bin/grep /usr/bin/egrep /usr/bin/fgrep pwd stat file du df uname whoami basename dirname cut tr echo cmp cksum "
               "md5 shasum nl date diff id true".split())
 # Ещё несколько, но только в читающем виде: иначе на каждую ждали бы судью.
 CAREFUL = {"sed": r"-n '?[\d,$]+p(;[\d,$]+p)*'?( [^-].*)?", "git": r"(-C \S+ )?(status|log|diff|show)( (?!--(output|ext|textconv|open)|-O).*)?",
@@ -244,7 +244,7 @@ CAREFUL = {"sed": r"-n '?[\d,$]+p(;[\d,$]+p)*'?( [^-].*)?", "git": r"(-C \S+ )?(
 SEARCH = {"grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack"}
 
 
-def parts(command: str) -> list[list[str]] | None:
+def parts(command: str, *, for_scripts: bool = False) -> list[list[str]] | None:
     """Простые команды, соединённые | && || ; или новой строкой. None: есть что-то, чего мы не разбираем."""
     clean, quote, i, command = "", "", 0, command.strip()
     while i < len(command):
@@ -252,6 +252,8 @@ def parts(command: str) -> list[list[str]] | None:
         if quote:
             if c == quote:
                 quote = ""
+            elif for_scripts and c == "$" and command[i + 1:i + 2] == '"':
+                pass    # конец шаблона grep, подстановки нет
             elif quote == '"' and c in "$`\\":
                 return None
         elif skip := re.compile(r"2>/dev/null(?=[\s|&;]|$)|2>&1(?=[\s|&;]|$)").match(command, i):
@@ -260,7 +262,8 @@ def parts(command: str) -> list[list[str]] | None:
         elif c in "'\"":
             quote = c
         elif c == "\n":         # то же, что «;», а пустая строка ничего не значит
-            c = "" if clean[-200:].rstrip().endswith(";") else " ; "
+            ends = (";", "&&", "|") if for_scripts else (";",)
+            c = " " if clean[-200:].rstrip().endswith(ends) else " ; "
         elif c in "$`\\!\r{}()<>#^[]" or command.startswith("**", i) or c == "~" and command[i + 1:i + 2] not in ("", "/", " ") \
                 or c == "=" and (not clean or clean[-1] in " \t|&;"):
             return None

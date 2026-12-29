@@ -87,7 +87,10 @@ def main():
     if got in ("judge", "ask"):
         fixed = got == "ask"
         body, about = permissions.describe(req)
-        got, *words = judge.settle(turn, who, req["tool_name"], body, str(req.get("cwd") or ""), fixed, about)
+        # Для поиска запускаемых файлов нужна команда без JSON с таймаутом. Судья по-прежнему видит все поля.
+        inp = req.get("tool_input") or {}
+        shell = inp.get("command") if req["tool_name"] == "Bash" and isinstance(inp.get("command"), str) else None
+        got, *words = judge.settle(turn, who, req["tool_name"], body, str(req.get("cwd") or ""), fixed, about, shell=shell)
         answer = {"behavior": "allow"} if got == "safe" else permissions.alone(*words) if got == "deny" else permissions.decide(req, turn, words, fixed)
         got, why = answer["behavior"], answer.get("message", "")
         if got == "allow" and (text := added(req, turn, "midway_step")):    # пришло, пока ждали судью или кнопку

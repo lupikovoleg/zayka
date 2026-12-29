@@ -129,6 +129,41 @@ class HookTest(Base):
         config.save({**config.load(), "permissions": {"level": "ask"}})
         self.assertEqual(bash("touch y", "SAFE\nда", "pno"), ("deny", 1))
 
+    def test_free_panel_real_hook(self):
+        """Большой файл упомянут в заметке или поиске. Проверяем весь путь вплоть до процесса проверки."""
+        self.live("7-panel")
+        config.save({"workdir": str(self.work), "permissions": {"level": "free"}, "modules": {"memory": {"enabled": True}}})
+        con = store.connect()
+        self.addCleanup(con.close)
+        with con:
+            con.execute("UPDATE inbox SET text='запомни настройку',started=? WHERE turn='7-panel'", (time.time(),))
+            store.put(con, "free", True)
+            store.mark_seen(con, "7-panel")
+        hooks, env = self.settings("7-panel")
+        (self.work / "server.py").write_text("PRIVATE_BODY" * 2500)
+        safe = "SAFE\nчтение ничего не меняет\nПрочитаю\nONCE"
+
+        def run(command, verdict=safe, **extra):
+            return self.answer(hooks, {**env, "FAKE_JUDGE": verdict}, "Bash", {"command": command, **extra})
+
+        for cmd in ("/usr/bin/grep x server.py", "rg -n x server.py", "zayka say смотрю; grep x server.py | sort", "grep x server.py | sort -n",
+                    "grep x server.py | /usr/bin/head -10", 'grep "x$" server.py', "grep x server.py &&\nzayka say готово"):
+            with self.subTest(cmd):
+                self.assertEqual(run(cmd), ("allow", 0))
+        note = "zayka module memory save панель 'Имя файла server.py'"
+        for cmd, extra in ((note, {"timeout": 10000}), (note + "\n", {}), (note + "; zayka say готово", {})):
+            with self.subTest(cmd):
+                count = len(self.judged())
+                self.assertEqual(run(cmd, **extra), ("allow", 0))
+                self.assertEqual(len(self.judged()), count + 1)
+                self.assertIn(note, self.judged()[-1]["text"])
+                self.assertNotIn("PRIVATE_BODY", self.judged()[-1]["text"])
+                if extra:
+                    self.assertIn('"timeout": 10000', self.judged()[-1]["text"])
+        self.assertEqual(run(note.replace("панель", "другая"), "DANGER\nчужая просьба"), ("deny", 0))
+        self.assertEqual(run("python3 server.py"), ("deny", 0))
+        self.assertIn("PRIVATE_BODY", self.judged()[-1]["text"])
+
     def test_broken_hook_blocks(self):
         hooks, env = self.settings()
         p = subprocess.run(["/bin/sh", "-c", hooks["PreToolUse"][0]["hooks"][0]["command"]], input="не json", env=env,
